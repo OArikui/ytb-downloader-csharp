@@ -1,7 +1,7 @@
 ; YtbDownloader installer (Inno Setup 6)
 ;
 ; Build (from the repository root, after `dotnet publish`):
-;   ISCC.exe /DAppVersion=0.3.2 installer\YtbDownloader.iss
+;   ISCC.exe /DAppVersion=0.4.0 installer\YtbDownloader.iss
 ;
 ; The installer sources are read from the staging folder defined by
 ; StageDir (default: ..\dist\stage, relative to this script). The folder
@@ -21,7 +21,7 @@
 #define MyAppExeName "YtbDownloader.exe"
 
 #ifndef AppVersion
-  #define AppVersion "0.3.2"
+  #define AppVersion "0.4.0"
 #endif
 
 #ifndef StageDir
@@ -29,7 +29,7 @@
 #endif
 
 ; Numeric file version for VersionInfoVersion (x.y.z). AppVersion may
-; carry a prerelease suffix (e.g. 0.3.2-beta.1), which is invalid there,
+; carry a prerelease suffix (e.g. 0.4.0-beta.1), which is invalid there,
 ; so CI passes FileVersion separately with the suffix stripped.
 #ifndef FileVersion
   #define FileVersion AppVersion

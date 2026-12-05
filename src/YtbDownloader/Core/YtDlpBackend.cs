@@ -4,6 +4,7 @@ using System.IO;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Security.Cryptography;
 using System.Threading;
 using System.Threading.Tasks;
 using YtbDownloader.Config;
@@ -37,7 +38,7 @@ public sealed class YtDlpBackend : IDownloadBackend
             "o", "output", "print", "download-archive", "ignore-config",
             "newline", "progress", "no-progress", "continue",
             "dump-single-json", "skip-download", "flat-playlist",
-            "ffmpeg-location", "source-address",
+            "ffmpeg-location", "source-address", "paths",
         },
         StringComparer.OrdinalIgnoreCase);
 
@@ -380,14 +381,35 @@ public sealed class YtDlpBackend : IDownloadBackend
             : config.DownloadDir;
         Directory.CreateDirectory(outputDir);
 
-        List<string> arguments = BuildDownloadArguments(
-            config,
-            request.Mode,
-            outputDir,
-            playlistItem,
-            resolvedAudioTitle,
-            extraArgs);
-        arguments.Add(downloadUrl);
+        string? thumbnailWorkDir = null;
+        bool isolatedThumbnailOutput = request.Mode == "audio" && config.AudioFormat == "mp3"
+            && config.EmbedAlbumArt && !config.Thumbnails;
+        if (isolatedThumbnailOutput)
+        {
+            thumbnailWorkDir = Path.Combine(
+                outputDir, ".ytb-downloader-thumbnails-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(thumbnailWorkDir);
+        }
+
+        List<string> arguments;
+        try
+        {
+            arguments = BuildDownloadArguments(
+                config,
+                request.Mode,
+                outputDir,
+                playlistItem,
+                resolvedAudioTitle,
+                extraArgs,
+                thumbnailWorkDir);
+            arguments.Add(downloadUrl);
+        }
+        catch
+        {
+            if (thumbnailWorkDir is not null)
+                CleanupEmbedThumbnails(Array.Empty<string>(), thumbnailWorkDir);
+            throw;
+        }
 
         bool conversionRequested = request.Mode == "video"
             || (request.Mode == "audio" && config.AudioFormat == "mp3");
@@ -407,6 +429,18 @@ public sealed class YtDlpBackend : IDownloadBackend
         if (taggingRequested)
             AppLogger.Event("tagging.started", "yt-dlpによる音声メタデータの埋め込みを開始します。",
                 new { stage = "yt_dlp", format = config.AudioFormat, embed_metadata = config.EmbedMetadata });
+        // Candidate tracking is needed only when MP3 album-art recovery can run.
+        // In ordinary video/audio downloads, do not enumerate or read output images.
+        bool trackThumbnailCandidates = isolatedThumbnailOutput
+            || (request.Mode == "audio" && config.AudioFormat == "mp3"
+                && config.EmbedAlbumArt && config.Thumbnails);
+        string thumbnailSearchDir = thumbnailWorkDir ?? outputDir;
+        bool hashThumbnailContents = thumbnailWorkDir is not null;
+        Dictionary<string, ThumbnailFingerprint> preexistingThumbnailFiles =
+            trackThumbnailCandidates
+                ? SnapshotThumbnailFiles(thumbnailSearchDir, hashThumbnailContents)
+                : new Dictionary<string, ThumbnailFingerprint>(StringComparer.OrdinalIgnoreCase);
+        var ownedThumbnailFiles = new List<string>();
         ProcessResult result;
         try
         {
@@ -416,6 +450,11 @@ public sealed class YtDlpBackend : IDownloadBackend
         }
         catch (OperationCanceledException)
         {
+            if (trackThumbnailCandidates)
+                ownedThumbnailFiles.AddRange(FindNewThumbnailFiles(
+                    thumbnailSearchDir, preexistingThumbnailFiles, hashThumbnailContents));
+            if (thumbnailWorkDir is not null)
+                CleanupEmbedThumbnails(ownedThumbnailFiles, thumbnailWorkDir);
             if (conversionRequested)
                 AppLogger.Event("conversion.cancelled", "メディア変換／結合がキャンセルされました。", level: "WARN");
             if (thumbnailRequested)
@@ -426,6 +465,11 @@ public sealed class YtDlpBackend : IDownloadBackend
         }
         catch (Exception ex)
         {
+            if (trackThumbnailCandidates)
+                ownedThumbnailFiles.AddRange(FindNewThumbnailFiles(
+                    thumbnailSearchDir, preexistingThumbnailFiles, hashThumbnailContents));
+            if (thumbnailWorkDir is not null)
+                CleanupEmbedThumbnails(ownedThumbnailFiles, thumbnailWorkDir);
             if (conversionRequested)
                 AppLogger.Event("conversion.failed", "メディア変換／結合を実行できませんでした。",
                     new { action = conversionAction, error = ex.Message }, level: "ERROR");
@@ -437,6 +481,10 @@ public sealed class YtDlpBackend : IDownloadBackend
                     new { stage = "yt_dlp", error = ex.Message }, level: "ERROR");
             throw;
         }
+        if (trackThumbnailCandidates)
+            ownedThumbnailFiles.AddRange(FindNewThumbnailFiles(
+                thumbnailSearchDir, preexistingThumbnailFiles, hashThumbnailContents));
+
         // 終了コードにかかわらず、stderr の項目単位エラーを記録する。
         RecordDownloadFailures(
             request, extraction, result.Stderr, result.ExitCode != 0);
@@ -445,6 +493,12 @@ public sealed class YtDlpBackend : IDownloadBackend
             Log403Diagnostics(result.Stderr, config);
             if (result.Files.Count == 0)
             {
+                if (thumbnailWorkDir is not null)
+                {
+                    int removed = CleanupEmbedThumbnails(ownedThumbnailFiles, thumbnailWorkDir);
+                    AppLogger.Event("thumbnail.cleanup", "取得した一時サムネイルを整理しました。",
+                        new { deleted_file_count = removed });
+                }
                 if (conversionRequested)
                     AppLogger.Event("conversion.failed", "メディア変換／結合に失敗しました。",
                         new { action = conversionAction, exit_code = result.ExitCode, failures = request.Failures.Select(f => new { url = f.Url, reason = f.Reason }).ToArray() },
@@ -501,7 +555,7 @@ public sealed class YtDlpBackend : IDownloadBackend
                     new { stage = "yt_dlp", file_count = result.Files.Count });
         }
 
-        var downloaded = new List<(string File, MediaEntry Entry)>();
+        var downloaded = new List<(string File, MediaEntry Entry, string? Thumbnail)>();
         Dictionary<string, MediaEntry> entriesById = extraction.Entries
             .Where(entry => !string.IsNullOrEmpty(entry.Id))
             .GroupBy(entry => entry.Id, StringComparer.Ordinal)
@@ -512,6 +566,8 @@ public sealed class YtDlpBackend : IDownloadBackend
             if (extraction.Entries.Any(entry => ArchiveContains(config, entry.Id)))
             {
                 AppLogger.Info("すべて取得済みです。");
+                if (thumbnailWorkDir is not null)
+                    CleanupEmbedThumbnails(ownedThumbnailFiles, thumbnailWorkDir);
                 request.Skipped = true;
                 return;
             }
@@ -539,6 +595,9 @@ public sealed class YtDlpBackend : IDownloadBackend
             entry ??= selectedEntry
                 ?? extraction.Entries.ElementAtOrDefault(i)
                 ?? new MediaEntry(extraction.Id, extraction.Title, extraction.Uploader, null, null);
+
+            string? thumbnailFile = FindThumbnailForMedia(
+                file, ownedThumbnailFiles, result.Files.Count == 1);
 
             AppLogger.Event(
                 "naming.started",
@@ -604,10 +663,12 @@ public sealed class YtDlpBackend : IDownloadBackend
                         reason_code = "filename_resolution_failed"
                     },
                     level: "ERROR");
+                if (thumbnailWorkDir is not null)
+                    CleanupEmbedThumbnails(ownedThumbnailFiles, thumbnailWorkDir);
                 throw;
             }
 
-            downloaded.Add((file, entry));
+            downloaded.Add((file, entry, thumbnailFile));
             request.SavedFiles.Add(file);
         }
 
@@ -615,12 +676,12 @@ public sealed class YtDlpBackend : IDownloadBackend
         {
             try
             {
-                foreach ((string file, MediaEntry entry) in downloaded)
+                foreach ((string file, MediaEntry entry, string? thumbnailFile) in downloaded)
                 {
                     try
                     {
                         await PostProcessAudioAsync(
-                            request, file, entry, config, ct).ConfigureAwait(false);
+                            request, file, entry, thumbnailFile, config, ct).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
@@ -634,13 +695,35 @@ public sealed class YtDlpBackend : IDownloadBackend
                             new { file = Path.GetFileName(file), exception_type = ex.GetType().FullName, error = ex.Message },
                             level: "WARN");
                         AppLogger.Warn($"音声の後処理に失敗しました: {file}: {ex.Message}");
+                        if (config.EmbedAlbumArt && config.AudioFormat == "mp3")
+                        {
+                            try
+                            {
+                                await EnsureJacketAsync(
+                                    file, thumbnailFile, entry.Id, config, request.DlId, ct)
+                                    .ConfigureAwait(false);
+                            }
+                            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                            {
+                                throw;
+                            }
+                            catch (Exception jacketException)
+                            {
+                                AppLogger.Event("jacket.missing", "ジャケ写の検証またはリカバリに失敗しました。",
+                                    new { file = Path.GetFileName(file), video_id = entry.Id,
+                                        result = "missing", reason_code = "verification_failed",
+                                        error = jacketException.Message }, level: "WARN");
+                            }
+                        }
                     }
                 }
             }
             finally
             {
-                int removedThumbnails = CleanupEmbedThumbnails(config, outputDir);
-                if (config.EmbedAlbumArt && !config.Thumbnails)
+                int removedThumbnails = thumbnailWorkDir is not null
+                    ? CleanupEmbedThumbnails(ownedThumbnailFiles, thumbnailWorkDir)
+                    : 0;
+                if (thumbnailWorkDir is not null)
                 {
                     AppLogger.Event(
                         "thumbnail.cleanup",
@@ -659,7 +742,8 @@ public sealed class YtDlpBackend : IDownloadBackend
         string outputDir,
         string? playlistItem,
         string? audioTitle,
-        IReadOnlyList<string> extraArgs)
+        IReadOnlyList<string> extraArgs,
+        string? thumbnailWorkDir)
     {
         // Python 版は audio モードで "曲名 - アーティスト.拡張子" を
         // テンプレートに直接渡す。C# 版も ID なしテンプレートに合わせ、
@@ -685,6 +769,15 @@ public sealed class YtDlpBackend : IDownloadBackend
             "-o", Path.Combine(outputDir, extensionTemplate),
             "--print", "after_move:FILE:%(id)s|%(filepath)s",
         };
+
+        // A rooted generic -o template wins over --paths thumbnail:<dir> in yt-dlp.
+        // Use the dedicated output-template namespace so thumbnails are physically
+        // written into this request's isolated directory.
+        if (!string.IsNullOrWhiteSpace(thumbnailWorkDir))
+        {
+            arguments.Add("-o");
+            arguments.Add("thumbnail:" + Path.Combine(thumbnailWorkDir, extensionTemplate));
+        }
 
         if (config.ForceIpv4)
         {
@@ -1071,6 +1164,7 @@ public sealed class YtDlpBackend : IDownloadBackend
         DownloadRequest request,
         string file,
         MediaEntry entry,
+        string? thumbnailFile,
         AppConfig config,
         CancellationToken ct)
     {
@@ -1170,36 +1264,42 @@ public sealed class YtDlpBackend : IDownloadBackend
                 "tagging.skipped",
                 "埋め込む音声タグがありません。",
                 new { file = fileName });
-            return;
+        }
+        else
+        {
+            AppLogger.Event(
+                "tagging.started",
+                "音声タグの埋め込みを開始します。",
+                new { stage = "ffmpeg_postprocess", file = fileName, fields = metadata.Keys.ToArray(), values = metadata });
+            try
+            {
+                bool tagged = await EmbedAudioMetadataAsync(
+                        file, metadata, config, request.DlId, ct)
+                    .ConfigureAwait(false);
+                AppLogger.Event(
+                    tagged ? "tagging.completed" : "tagging.failed",
+                    tagged ? "音声タグの埋め込みが完了しました。" : "音声タグを埋め込めませんでした。",
+                    new { stage = "ffmpeg_postprocess", file = fileName, fields = metadata.Keys.ToArray(), values = metadata },
+                    level: tagged ? "INFO" : "WARN");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Event(
+                    "tagging.failed",
+                    "音声タグの埋め込み中にエラーが発生しました。",
+                    new { stage = "ffmpeg_postprocess", file = fileName, exception_type = ex.GetType().FullName, error = ex.Message },
+                    level: "ERROR");
+            }
         }
 
-        AppLogger.Event(
-            "tagging.started",
-            "音声タグの埋め込みを開始します。",
-            new { stage = "ffmpeg_postprocess", file = fileName, fields = metadata.Keys.ToArray(), values = metadata });
-        try
+        if (config.EmbedAlbumArt && config.AudioFormat == "mp3")
         {
-            bool tagged = await EmbedAudioMetadataAsync(
-                    file, metadata, config, request.DlId, ct)
-                .ConfigureAwait(false);
-            AppLogger.Event(
-                tagged ? "tagging.completed" : "tagging.failed",
-                tagged ? "音声タグの埋め込みが完了しました。" : "音声タグを埋め込めませんでした。",
-                new { stage = "ffmpeg_postprocess", file = fileName, fields = metadata.Keys.ToArray(), values = metadata },
-                level: tagged ? "INFO" : "WARN");
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            AppLogger.Event(
-                "tagging.failed",
-                "音声タグの埋め込み中にエラーが発生しました。",
-                new { stage = "ffmpeg_postprocess", file = fileName, exception_type = ex.GetType().FullName, error = ex.Message },
-                level: "ERROR");
-            throw;
+            await EnsureJacketAsync(
+                file, thumbnailFile, entry.Id, config, request.DlId, ct).ConfigureAwait(false);
         }
     }
 
@@ -1299,38 +1399,295 @@ public sealed class YtDlpBackend : IDownloadBackend
         }
     }
 
-    private static int CleanupEmbedThumbnails(AppConfig config, string outputDir)
+    private static readonly HashSet<string> ThumbnailExtensions = new(
+        new[] { ".jpg", ".jpeg", ".webp", ".png" }, StringComparer.OrdinalIgnoreCase);
+
+    private sealed record ThumbnailFingerprint(long Length, long LastWriteUtcTicks, string? Sha256);
+
+    private static Dictionary<string, ThumbnailFingerprint> SnapshotThumbnailFiles(
+        string directory, bool hashContents)
     {
-        if (!config.EmbedAlbumArt || config.Thumbnails)
-            return 0;
+        var snapshot = new Dictionary<string, ThumbnailFingerprint>(StringComparer.OrdinalIgnoreCase);
+        if (!Directory.Exists(directory))
+            return snapshot;
 
-        int deletedFileCount = 0;
-        foreach (string directory in new[] { outputDir, config.DownloadDir }
-                     .Distinct(StringComparer.OrdinalIgnoreCase))
+        foreach (string file in Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly))
         {
-            if (!Directory.Exists(directory))
+            if (!ThumbnailExtensions.Contains(Path.GetExtension(file)))
                 continue;
-
-            foreach (string pattern in new[] { "*.jpg", "*.jpeg", "*.webp", "*.png" })
+            try
             {
-                foreach (string file in Directory.EnumerateFiles(
-                             directory,
-                             pattern,
-                             SearchOption.TopDirectoryOnly))
+                var info = new FileInfo(file);
+                string? sha256 = hashContents
+                    ? Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file)))
+                    : null;
+                snapshot[Path.GetFullPath(file)] = new ThumbnailFingerprint(
+                    info.Length, info.LastWriteTimeUtc.Ticks, sha256);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        return snapshot;
+    }
+
+    private static List<string> FindNewThumbnailFiles(
+        string directory,
+        Dictionary<string, ThumbnailFingerprint> preexisting,
+        bool compareContentHash)
+    {
+        var changed = new List<string>();
+        if (!Directory.Exists(directory))
+            return changed;
+
+        foreach (string file in Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly))
+        {
+            if (!ThumbnailExtensions.Contains(Path.GetExtension(file)))
+                continue;
+            string fullPath = Path.GetFullPath(file);
+            try
+            {
+                var info = new FileInfo(fullPath);
+                if (!preexisting.TryGetValue(fullPath, out ThumbnailFingerprint? previous))
                 {
-                    try
-                    {
-                        File.Delete(file);
-                        deletedFileCount++;
-                    }
-                    catch (Exception ex)
-                    {
-                        AppLogger.Warn($"サムネイルの削除に失敗しました: {file}: {ex.Message}");
-                    }
+                    changed.Add(fullPath);
+                    continue;
+                }
+
+                // The regular output directory is metadata-gated: unrelated image
+                // contents are never read. A changed size or write timestamp is
+                // sufficient evidence that yt-dlp touched this candidate during
+                // this request. The isolated per-request directory may additionally
+                // compare hashes because it contains only this request's thumbnails.
+                bool metadataChanged = previous.Length != info.Length
+                    || previous.LastWriteUtcTicks != info.LastWriteTimeUtc.Ticks;
+                if (!metadataChanged)
+                    continue;
+
+                if (compareContentHash && previous.Sha256 is not null)
+                {
+                    string currentHash = Convert.ToHexString(
+                        SHA256.HashData(File.ReadAllBytes(fullPath)));
+                    if (string.Equals(previous.Sha256, currentHash, StringComparison.Ordinal))
+                        continue;
+                }
+
+                changed.Add(fullPath);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        return changed.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private static string? FindThumbnailForMedia(
+        string mediaFile, IReadOnlyCollection<string> ownedFiles,
+        bool allowSingleFileFallback)
+    {
+        string stem = Path.GetFileNameWithoutExtension(mediaFile);
+        string? exact = ownedFiles.FirstOrDefault(file =>
+            string.Equals(Path.GetFileNameWithoutExtension(file), stem, StringComparison.OrdinalIgnoreCase));
+        if (exact is not null)
+            return exact;
+
+        return allowSingleFileFallback && ownedFiles.Count == 1 ? ownedFiles.First() : null;
+    }
+
+    private static int CleanupEmbedThumbnails(
+        IEnumerable<string> ownedFiles, string? ownedDirectory = null)
+    {
+        int deleted = 0;
+        foreach (string file in ownedFiles.Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            try
+            {
+                if (File.Exists(file))
+                {
+                    File.Delete(file);
+                    deleted++;
                 }
             }
+            catch (Exception ex)
+            {
+                AppLogger.Warn($"サムネイルの削除に失敗しました: {file}: {ex.Message}");
+            }
         }
-        return deletedFileCount;
+        if (!string.IsNullOrWhiteSpace(ownedDirectory) && Directory.Exists(ownedDirectory))
+        {
+            try
+            {
+                Directory.Delete(ownedDirectory);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn($"一時サムネイルフォルダの削除に失敗しました: {ownedDirectory}: {ex.Message}");
+            }
+        }
+        return deleted;
+    }
+
+    private static async Task EnsureJacketAsync(
+        string audioFile,
+        string? thumbnailFile,
+        string videoId,
+        AppConfig config,
+        string dlId,
+        CancellationToken ct)
+    {
+        string fileName = Path.GetFileName(audioFile);
+        (bool? HasPicture, string? Error) initial = await VerifyAttachedPictureAsync(
+            audioFile, config, dlId, ct).ConfigureAwait(false);
+        if (initial.HasPicture == true)
+        {
+            AppLogger.Event("jacket.verified", "最終MP3のAPICフレームを確認しました。",
+                new { file = fileName, video_id = videoId, result = "present", reason_code = "already_embedded" });
+            return;
+        }
+
+        string? reason = initial.HasPicture is null ? "verification_failed" : null;
+        if (initial.HasPicture is null)
+            AppLogger.Warn($"APIC検証に失敗しました: {fileName}: {initial.Error}", dlId);
+
+        if (string.IsNullOrWhiteSpace(thumbnailFile) || !File.Exists(thumbnailFile))
+        {
+            reason ??= "thumbnail_unavailable";
+            AppLogger.Event("jacket.missing", "ジャケ写を埋め込めませんでした。",
+                new { file = fileName, video_id = videoId, result = "missing", reason_code = reason });
+            return;
+        }
+
+        string? ffmpeg = ResolveFfmpeg(config);
+        if (ffmpeg is null)
+        {
+            AppLogger.Event("jacket.missing", "ジャケ写を埋め込めませんでした。",
+                new { file = fileName, video_id = videoId, result = "missing", reason_code = "embed_failed" });
+            return;
+        }
+
+        string directory = Path.GetDirectoryName(audioFile) ?? ".";
+        string? convertedJpeg = null;
+        string imageForEmbedding = thumbnailFile;
+        try
+        {
+            if (!Path.GetExtension(thumbnailFile).Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+                && !Path.GetExtension(thumbnailFile).Equals(".jpeg", StringComparison.OrdinalIgnoreCase))
+            {
+                convertedJpeg = Path.Combine(directory, Path.GetRandomFileName() + ".jpg");
+                ProcessResult conversion = await RunProcessAsync(ffmpeg,
+                    new[] { "-v", "error", "-i", thumbnailFile, "-frames:v", "1", "-q:v", "2", "-y", convertedJpeg },
+                    null, ct, dlId).ConfigureAwait(false);
+                if (conversion.ExitCode != 0 || !File.Exists(convertedJpeg))
+                {
+                    AppLogger.Event("jacket.missing", "サムネイル画像をJPEGへ変換できませんでした。",
+                        new { file = fileName, video_id = videoId, result = "missing", reason_code = "unsupported_format" },
+                        level: "WARN");
+                    return;
+                }
+                imageForEmbedding = convertedJpeg;
+            }
+
+            string temporary = Path.Combine(directory, Path.GetRandomFileName() + Path.GetExtension(audioFile));
+            try
+            {
+                ProcessResult embed = await RunProcessAsync(ffmpeg,
+                    new[]
+                    {
+                        "-v", "error", "-i", audioFile, "-i", imageForEmbedding,
+                        "-map", "0:a:0", "-map", "1:v:0", "-map_metadata", "0", "-map_chapters", "0",
+                        "-c", "copy", "-id3v2_version", "3", "-disposition:v:0", "attached_pic",
+                        "-metadata:s:v", "title=Album cover", "-metadata:s:v", "comment=Cover (front)",
+                        "-y", temporary
+                    }, null, ct, dlId).ConfigureAwait(false);
+                if (embed.ExitCode == 0 && File.Exists(temporary))
+                    File.Move(temporary, audioFile, overwrite: true);
+                else
+                    AppLogger.Warn($"ジャケ写のリカバリ埋め込みに失敗しました: {fileName}: {Tail(embed.Stderr, 800)}", dlId);
+            }
+            finally
+            {
+                if (File.Exists(temporary)) File.Delete(temporary);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn($"ジャケ写のリカバリ処理に失敗しました: {fileName}: {ex.Message}", dlId);
+        }
+        finally
+        {
+            if (convertedJpeg is not null && File.Exists(convertedJpeg))
+                File.Delete(convertedJpeg);
+        }
+
+        (bool? HasPicture, string? Error) final = await VerifyAttachedPictureAsync(
+            audioFile, config, dlId, ct).ConfigureAwait(false);
+        if (final.HasPicture == true)
+        {
+            AppLogger.Event("jacket.verified", "最終MP3のAPICフレームを確認しました。",
+                new { file = fileName, video_id = videoId, result = "present", reason_code = "recovery_embedded" });
+        }
+        else
+        {
+            string reasonCode = final.HasPicture is null ? "verification_failed" : "embed_failed";
+            AppLogger.Event("jacket.missing", "最終MP3にAPICフレームがありません。",
+                new { file = fileName, video_id = videoId, result = "missing", reason_code = reasonCode });
+        }
+    }
+
+    private static async Task<(bool? HasPicture, string? Error)> VerifyAttachedPictureAsync(
+        string audioFile, AppConfig config, string dlId, CancellationToken ct)
+    {
+        string ffprobe = ResolveFfprobe(config);
+        ProcessResult result;
+        try
+        {
+            result = await RunProcessAsync(ffprobe,
+                new[] { "-v", "error", "-select_streams", "v", "-show_entries",
+                    "stream_disposition=attached_pic", "-of", "json", audioFile },
+                null, ct, dlId).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { return (null, ex.Message); }
+
+        if (result.ExitCode != 0)
+            return (null, Tail(result.Stderr, 800));
+        try
+        {
+            using JsonDocument document = JsonDocument.Parse(result.Stdout);
+            if (!document.RootElement.TryGetProperty("streams", out JsonElement streams))
+                return (false, null);
+            foreach (JsonElement stream in streams.EnumerateArray())
+            {
+                if (stream.TryGetProperty("disposition", out JsonElement disposition)
+                    && disposition.TryGetProperty("attached_pic", out JsonElement attached)
+                    && attached.GetInt32() == 1)
+                    return (true, null);
+            }
+            return (false, null);
+        }
+        catch (JsonException ex) { return (null, ex.Message); }
+    }
+
+    private static string ResolveFfprobe(AppConfig config)
+    {
+        string value = config.FfmpegLocation;
+        if (Directory.Exists(value))
+        {
+            string candidate = Path.Combine(value, "ffprobe.exe");
+            if (File.Exists(candidate)) return candidate;
+            candidate = Path.Combine(value, "ffprobe");
+            if (File.Exists(candidate)) return candidate;
+            return "ffprobe";
+        }
+        if (File.Exists(value))
+        {
+            string? directory = Path.GetDirectoryName(Path.GetFullPath(value));
+            string candidate = Path.Combine(directory ?? ".", OperatingSystem.IsWindows() ? "ffprobe.exe" : "ffprobe");
+            if (File.Exists(candidate)) return candidate;
+        }
+        return "ffprobe";
     }
 
     private static (string? PlaylistItem, string DownloadUrl) ResolvePlaylistItemSelection(
