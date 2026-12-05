@@ -79,11 +79,20 @@ public sealed class DownloadQueue
         {
             Url = url,
             Mode = mode,
+            VideoId = YtDlpBackend.VideoIdFromUrl(url),
             Priority = priority,
             Description = url,
             ExtraArgs = extraArgs ?? [],
             Sequence = Interlocked.Increment(ref _nextSequence),
         };
+        using (AppLogger.BeginDownload(req.DlId))
+        {
+            AppLogger.Event(
+                "queue.enqueued",
+                "ダウンロード要求をキューに追加しました。",
+                new { mode = req.Mode, priority = req.Priority, url = req.Url, video_id = req.VideoId });
+        }
+
         lock (_lock)
         {
             if (priority > 0) _queue.Insert(0, req);
@@ -156,6 +165,7 @@ public sealed class DownloadQueue
 
     private async Task ResolveTitleAsync(DownloadRequest req)
     {
+        using var logScope = AppLogger.BeginDownload(req.DlId);
         CancellationToken ct = _probeCts.Token;
         try
         {
@@ -212,34 +222,39 @@ public sealed class DownloadQueue
                 continue;
             }
 
-            try
+            using (AppLogger.BeginDownload(item.DlId))
             {
-                await RunAsync(item, ct).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                item.Error = "キャンセルされました";
-                if (!item.HasFailures)
-                    item.AddFailure(item.Url, item.Title, item.Error);
-            }
-            catch (Exception ex)
-            {
-                item.Error = ex.Message;
-                // バックエンドが項目単位の失敗を記録済みなら、そちらを優先する。
-                if (!item.HasFailures)
-                    item.AddFailure(item.Url, item.Title, ex.Message);
-                AppLogger.Exception($"キューの処理に失敗しました: {item.Url}", ex);
-            }
-            finally
-            {
-                ReportFailures(item);
-                lock (_lock)
+                AppLogger.Event("queue.processing.started", "キューからダウンロード要求を取り出しました。",
+                    new { mode = item.Mode, sequence = item.Sequence, video_id = item.VideoId });
+                try
                 {
-                    if (ReferenceEquals(_running, item)) _running = null;
-                    item.Done = true;
-                    _completed++;
+                    await RunAsync(item, ct).ConfigureAwait(false);
                 }
-                EmitStatus();
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    item.Error = "キャンセルされました";
+                    if (!item.HasFailures)
+                        item.AddFailure(item.Url, item.Title, item.Error);
+                    AppLogger.Event("queue.processing.cancelled", "キュー処理がキャンセルされました。", level: "WARN");
+                }
+                catch (Exception ex)
+                {
+                    item.Error = ex.Message;
+                    if (!item.HasFailures)
+                        item.AddFailure(item.Url, item.Title, ex.Message);
+                    AppLogger.Exception("キューの処理に失敗しました。", ex);
+                }
+                finally
+                {
+                    ReportFailures(item);
+                    lock (_lock)
+                    {
+                        if (ReferenceEquals(_running, item)) _running = null;
+                        item.Done = true;
+                        _completed++;
+                    }
+                    EmitStatus();
+                }
             }
         }
     }

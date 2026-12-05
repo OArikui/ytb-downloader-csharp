@@ -74,6 +74,12 @@ public sealed class YtDlpBackend : IDownloadBackend
         AppConfig config,
         CancellationToken ct = default)
     {
+        using var logScope = AppLogger.BeginDownload(request.DlId);
+        AppLogger.Event(
+            "metadata.probe.started",
+            "キュー表示用のメタデータ取得を開始します。",
+            new { url = request.Url, mode = request.Mode, video_id = request.VideoId ?? VideoIdFromUrl(request.Url) });
+
         var arguments = new List<string>
         {
             "--ignore-config",
@@ -93,10 +99,17 @@ public sealed class YtDlpBackend : IDownloadBackend
         try
         {
             ProcessResult result = await RunProcessAsync(
-                    ResolveYtDlp(config), arguments, progressCallback: null, ct: ct)
+                    ResolveYtDlp(config), arguments, progressCallback: null, ct: ct, dlId: request.DlId)
                 .ConfigureAwait(false);
             if (result.ExitCode != 0 || string.IsNullOrWhiteSpace(result.Stdout))
+            {
+                AppLogger.Event(
+                    "metadata.probe.failed",
+                    "キュー表示用のメタデータを取得できませんでした。",
+                    new { exit_code = result.ExitCode },
+                    level: "WARN");
                 return new DownloadInfo(null, null, null);
+            }
 
             using JsonDocument document = JsonDocument.Parse(result.Stdout);
             JsonElement root = document.RootElement;
@@ -108,7 +121,13 @@ public sealed class YtDlpBackend : IDownloadBackend
             string id = GetString(root, "id");
 
             if (isPlaylist)
+            {
+                AppLogger.Event(
+                    "metadata.probe.completed",
+                    "キュー表示用のメタデータを取得しました。",
+                    new { kind = "list", original_title = title, uploader, video_id = id, has_track = false, track = (string?)null, has_artist = false, artist = (string?)null });
                 return new DownloadInfo("list", title, id, uploader);
+            }
 
             string? track = GetStringOrNull(root, "track");
             string? artist = GetStringOrNull(root, "artist")
@@ -116,6 +135,23 @@ public sealed class YtDlpBackend : IDownloadBackend
             string? resolved = request.Mode == "audio"
                 ? NamingService.BuildAudioName(title, uploader, track, artist).Filename
                 : null;
+            AppLogger.Event(
+                "metadata.probe.completed",
+                "キュー表示用のメタデータを取得しました。",
+                new
+                {
+                    kind = "single", original_title = title, uploader, video_id = id,
+                    has_track = !string.IsNullOrWhiteSpace(track), track,
+                    has_artist = !string.IsNullOrWhiteSpace(artist), artist,
+                    resolved_title = resolved
+                });
+            if (resolved is not null)
+            {
+                AppLogger.Event(
+                    "naming.resolved",
+                    "音声ファイルの命名候補を決定しました。",
+                    new { file_name = resolved, source = "metadata_probe" });
+            }
             return new DownloadInfo(
                 "single",
                 resolved ?? title,
@@ -125,9 +161,19 @@ public sealed class YtDlpBackend : IDownloadBackend
                 artist,
                 resolved);
         }
-        catch (Exception ex) when (ex is not OperationCanceledException)
+        catch (OperationCanceledException)
         {
-            AppLogger.Warn($"タイトル情報の取得に失敗しました: {request.Url}: {ex.Message}");
+            AppLogger.Event("metadata.probe.cancelled", "メタデータ取得がキャンセルされました。", level: "WARN");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Event(
+                "metadata.probe.failed",
+                "キュー表示用のメタデータ取得に失敗しました。",
+                new { exception_type = ex.GetType().FullName, error = ex.Message },
+                level: "WARN");
+            AppLogger.Warn($"タイトル情報の取得に失敗しました: {request.Url}: {ex.Message}", request.DlId);
             return new DownloadInfo(null, null, null);
         }
     }
@@ -139,6 +185,60 @@ public sealed class YtDlpBackend : IDownloadBackend
         Action<DownloadProgress>? progressCallback = null,
         CancellationToken ct = default)
     {
+        using var logScope = AppLogger.BeginDownload(request.DlId);
+        AppLogger.Event(
+            "download.started",
+            "ダウンロードを開始します。",
+            new { url = request.Url, mode = request.Mode, video_id = request.VideoId ?? VideoIdFromUrl(request.Url) });
+        try
+        {
+            await DownloadCoreAsync(request, config, infoCallback, progressCallback, ct)
+                .ConfigureAwait(false);
+            string completedEvent = request.Skipped ? "download.skipped"
+                : request.HasFailures ? "download.partially_completed" : "download.completed";
+            AppLogger.Event(
+                completedEvent,
+                request.Skipped ? "アーカイブ済みのためダウンロードをスキップしました。"
+                    : request.HasFailures ? "一部失敗を含むダウンロード処理が完了しました。" : "ダウンロード処理が完了しました。",
+                new
+                {
+                    mode = request.Mode,
+                    status = request.Skipped ? "skipped" : request.HasFailures ? "partial" : "completed",
+                    video_id = request.VideoId ?? VideoIdFromUrl(request.Url),
+                    title = request.ResolvedTitle ?? request.Title,
+                    failure_count = request.FailureCount,
+                    failures = request.Failures.Select(f => new { url = f.Url, reason = f.Reason, title = f.Title }).ToArray(),
+                    files = request.SavedFiles.Select(path => new
+                    {
+                        path,
+                        file_name = Path.GetFileName(path),
+                        audio_stream_sha256 = request.AudioStreamHashes.GetValueOrDefault(path)
+                    }).ToArray()
+                });
+        }
+        catch (OperationCanceledException)
+        {
+            AppLogger.Event("download.cancelled", "ダウンロードがキャンセルされました。", level: "WARN");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Event(
+                "download.failed",
+                "ダウンロードに失敗しました。",
+                new { stage = "download", exception_type = ex.GetType().FullName, error = ex.Message },
+                level: "ERROR");
+            throw;
+        }
+    }
+
+    private async Task DownloadCoreAsync(
+        DownloadRequest request,
+        AppConfig config,
+        Action<DownloadInfo>? infoCallback,
+        Action<DownloadProgress>? progressCallback,
+        CancellationToken ct)
+    {
         if (request.Mode is not ("video" or "audio"))
             throw new ArgumentException($"不正なモードです:{request.Mode}", nameof(request));
         if (string.IsNullOrWhiteSpace(request.Url))
@@ -146,7 +246,6 @@ public sealed class YtDlpBackend : IDownloadBackend
 
         Directory.CreateDirectory(config.DownloadDir);
         Directory.CreateDirectory(Path.GetDirectoryName(config.ArchiveFile) ?? config.DownloadDir);
-        Directory.CreateDirectory(config.LogDir);
 
         AppLogger.Info("ダウンロードを開始します。");
         AppLogger.Info($"URL: {request.Url}");
@@ -155,8 +254,8 @@ public sealed class YtDlpBackend : IDownloadBackend
         IReadOnlyList<string> extraArgs = FilterExtraArgs(request.ExtraArgs);
 
         (string? playlistItem, string downloadUrl) = ResolvePlaylistItemSelection(request.Url);
-        ExtractionResult extraction = await ExtractAsync(
-                downloadUrl, playlistItem, config, extraArgs, ct)
+        ExtractionResult extraction = await ExtractWithEventsAsync(
+                downloadUrl, playlistItem, config, extraArgs, request.DlId, ct)
             .ConfigureAwait(false);
 
         int? playlistTotal = extraction.PlaylistCount
@@ -174,7 +273,8 @@ public sealed class YtDlpBackend : IDownloadBackend
                 "単体動画としてダウンロードします。");
             playlistItem = null;
             downloadUrl = SingleVideoUrl(request.Url);
-            extraction = await ExtractAsync(downloadUrl, null, config, extraArgs, ct)
+            extraction = await ExtractWithEventsAsync(
+                    downloadUrl, null, config, extraArgs, request.DlId, ct)
                 .ConfigureAwait(false);
         }
 
@@ -252,7 +352,16 @@ public sealed class YtDlpBackend : IDownloadBackend
                 selectedEntry.Artist).Filename;
         }
         if (request.Mode == "audio")
+        {
             request.ResolvedTitle = resolvedAudioTitle;
+            if (!string.IsNullOrWhiteSpace(resolvedAudioTitle))
+            {
+                AppLogger.Event(
+                    "naming.resolved",
+                    "音声ファイル名をメタデータから決定しました。",
+                    new { file_name = resolvedAudioTitle, video_id = selectedEntry?.Id });
+            }
+        }
 
         infoCallback?.Invoke(new DownloadInfo(
             extraction.IsPlaylist ? "list" : "single",
@@ -280,29 +389,116 @@ public sealed class YtDlpBackend : IDownloadBackend
             extraArgs);
         arguments.Add(downloadUrl);
 
-        ProcessResult result = await RunProcessAsync(
-                ResolveYtDlp(config), arguments, progressCallback, ct)
-            .ConfigureAwait(false);
+        bool conversionRequested = request.Mode == "video"
+            || (request.Mode == "audio" && config.AudioFormat == "mp3");
+        string conversionAction = request.Mode == "video" ? "merge_video_audio" : "extract_audio_to_mp3";
+        string conversionFormat = request.Mode == "video" ? "mp4" : config.AudioFormat;
+        string conversionQuality = request.Mode == "video" ? "bestvideo+bestaudio/best" : config.AudioBitrate.ToString();
+        bool thumbnailRequested = config.Thumbnails
+            || (request.Mode == "audio" && config.AudioFormat == "mp3" && config.EmbedAlbumArt);
+        bool thumbnailEmbedRequested = request.Mode == "audio" && config.AudioFormat == "mp3" && config.EmbedAlbumArt;
+        bool taggingRequested = request.Mode == "audio" && config.EmbedMetadata;
+        if (conversionRequested)
+            AppLogger.Event("conversion.started", "メディア変換／結合を開始します。",
+                new { action = conversionAction, mode = request.Mode, format = conversionFormat, quality = conversionQuality });
+        if (thumbnailRequested)
+            AppLogger.Event("thumbnail.started", "サムネイルの取得／埋め込みを開始します。",
+                new { download_requested = config.Thumbnails || thumbnailEmbedRequested, embed_requested = thumbnailEmbedRequested });
+        if (taggingRequested)
+            AppLogger.Event("tagging.started", "yt-dlpによる音声メタデータの埋め込みを開始します。",
+                new { stage = "yt_dlp", format = config.AudioFormat, embed_metadata = config.EmbedMetadata });
+        ProcessResult result;
+        try
+        {
+            result = await RunProcessAsync(
+                    ResolveYtDlp(config), arguments, progressCallback, ct, request.DlId)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            if (conversionRequested)
+                AppLogger.Event("conversion.cancelled", "メディア変換／結合がキャンセルされました。", level: "WARN");
+            if (thumbnailRequested)
+                AppLogger.Event("thumbnail.cancelled", "サムネイル処理がキャンセルされました。", level: "WARN");
+            if (taggingRequested)
+                AppLogger.Event("tagging.cancelled", "タグ処理がキャンセルされました。", level: "WARN");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            if (conversionRequested)
+                AppLogger.Event("conversion.failed", "メディア変換／結合を実行できませんでした。",
+                    new { action = conversionAction, error = ex.Message }, level: "ERROR");
+            if (thumbnailRequested)
+                AppLogger.Event("thumbnail.failed", "サムネイル処理を実行できませんでした。",
+                    new { error = ex.Message }, level: "ERROR");
+            if (taggingRequested)
+                AppLogger.Event("tagging.failed", "yt-dlpによるタグ処理を実行できませんでした。",
+                    new { stage = "yt_dlp", error = ex.Message }, level: "ERROR");
+            throw;
+        }
         // 終了コードにかかわらず、stderr の項目単位エラーを記録する。
         RecordDownloadFailures(
             request, extraction, result.Stderr, result.ExitCode != 0);
         if (result.ExitCode != 0)
         {
             Log403Diagnostics(result.Stderr, config);
-
-            // プレイリスト/アルバムでは、一部の項目が失敗しても yt-dlp は
-            // 残りの項目を取得して非ゼロで終了する。取得できたファイルが
-            // ある場合は、その項目だけ保存して処理を継続する。
             if (result.Files.Count == 0)
             {
+                if (conversionRequested)
+                    AppLogger.Event("conversion.failed", "メディア変換／結合に失敗しました。",
+                        new { action = conversionAction, exit_code = result.ExitCode, failures = request.Failures.Select(f => new { url = f.Url, reason = f.Reason }).ToArray() },
+                        level: "ERROR");
+                if (thumbnailRequested)
+                    AppLogger.Event("thumbnail.failed", "サムネイル処理に失敗しました。",
+                        new { exit_code = result.ExitCode, failures = request.Failures.Select(f => new { url = f.Url, reason = f.Reason }).ToArray() }, level: "WARN");
+                if (taggingRequested)
+                    AppLogger.Event("tagging.failed", "yt-dlpによるタグ処理に失敗しました。",
+                        new { stage = "yt_dlp", exit_code = result.ExitCode }, level: "WARN");
                 throw new InvalidOperationException(
                     $"yt-dlp の実行に失敗しました（終了コード {result.ExitCode}）: " +
                     Tail(result.Stderr, 2000));
             }
 
+            // v0.3.0 partial-failure contract: keep successful files and report failures.
+            if (conversionRequested)
+                AppLogger.Event("conversion.partially_failed", "一部の項目で変換／取得に失敗しましたが、成功ファイルの処理を継続します。",
+                    new
+                    {
+                        action = conversionAction,
+                        exit_code = result.ExitCode,
+                        successful_file_count = result.Files.Count,
+                        failures = request.Failures.Select(f => new { url = f.Url, title = f.Title, reason = f.Reason }).ToArray()
+                    },
+                    level: "WARN");
             AppLogger.Warn(
-                $"一部の項目をダウンロードできませんでした（{request.FailureCount}件）。" +
-                "取得できた項目のみ保存します。");
+                $"一部の項目をダウンロードできませんでした（{request.FailureCount}件）。取得できた項目のみ保存します。");
+        }
+        else if (conversionRequested)
+        {
+            AppLogger.Event("conversion.completed", "メディア変換／結合が完了しました。",
+                new { action = conversionAction, format = conversionFormat, quality = conversionQuality, file_count = result.Files.Count });
+        }
+        if (result.ExitCode != 0 && result.Files.Count > 0)
+        {
+            // The non-zero yt-dlp exit code does not identify which post-processing
+            // stage failed. Emit neutral completion records instead of misattributing
+            // download/conversion failures to thumbnail or tagging.
+            if (thumbnailRequested)
+                AppLogger.Event("thumbnail.finished", "サムネイル処理を終了しました（項目単位の失敗箇所は特定できません）。",
+                    new { exit_code = result.ExitCode, successful_file_count = result.Files.Count }, level: "WARN");
+            if (taggingRequested)
+                AppLogger.Event("tagging.finished", "タグ処理を終了しました（項目単位の失敗箇所は特定できません）。",
+                    new { stage = "yt_dlp", exit_code = result.ExitCode, successful_file_count = result.Files.Count }, level: "WARN");
+        }
+        else
+        {
+            if (thumbnailRequested)
+                AppLogger.Event("thumbnail.completed", "サムネイル処理が完了しました。",
+                    new { download_requested = config.Thumbnails || thumbnailEmbedRequested, embed_requested = thumbnailEmbedRequested, file_count = result.Files.Count });
+            if (taggingRequested)
+                AppLogger.Event("tagging.completed", "yt-dlpによる音声タグ処理が完了しました。",
+                    new { stage = "yt_dlp", file_count = result.Files.Count });
         }
 
         var downloaded = new List<(string File, MediaEntry Entry)>();
@@ -344,50 +540,114 @@ public sealed class YtDlpBackend : IDownloadBackend
                 ?? extraction.Entries.ElementAtOrDefault(i)
                 ?? new MediaEntry(extraction.Id, extraction.Title, extraction.Uploader, null, null);
 
-            string extension = Path.GetExtension(file);
-            string desired = request.Mode == "video"
-                ? NamingService.BuildVideoName(entry.Title, entry.Id.Length > 0 ? entry.Id : id)
-                : NamingService.BuildAudioName(
-                    entry.Title,
-                    entry.Uploader,
-                    entry.Track,
-                    entry.Artist).Filename;
-
-            string target = Path.Combine(
-                Path.GetDirectoryName(file) ?? outputDir,
-                desired + extension);
-            if (!string.Equals(
-                    Path.GetFullPath(file),
-                    Path.GetFullPath(target),
-                    StringComparison.OrdinalIgnoreCase))
+            AppLogger.Event(
+                "naming.started",
+                "ダウンロードファイルの保存名を決定します。",
+                new { mode = request.Mode, original_name = Path.GetFileName(file) });
+            try
             {
-                target = EnsureUniquePath(target);
-                File.Move(file, target);
-                AppLogger.Info(
-                    $"ファイル名を変更しました: {Path.GetFileName(file)} -> " +
-                    $"{Path.GetFileName(target)}");
-                file = target;
+                string extension = Path.GetExtension(file);
+                string desired = request.Mode == "video"
+                    ? NamingService.BuildVideoName(entry.Title, entry.Id.Length > 0 ? entry.Id : id)
+                    : NamingService.BuildAudioName(
+                        entry.Title,
+                        entry.Uploader,
+                        entry.Track,
+                        entry.Artist).Filename;
+
+                string target = Path.Combine(
+                    Path.GetDirectoryName(file) ?? outputDir,
+                    desired + extension);
+                AppLogger.Event(
+                    "naming.resolved",
+                    "ダウンロードファイルの保存名を決定しました。",
+                    new
+                    {
+                        video_id = entry.Id.Length > 0 ? entry.Id : id,
+                        file_name = Path.GetFileName(target),
+                        method = request.Mode == "video" ? "title_and_video_id"
+                            : (!string.IsNullOrWhiteSpace(entry.Track) && !string.IsNullOrWhiteSpace(entry.Artist)
+                                ? "metadata_track_artist" : "title_parser_fallback"),
+                        status = "resolved",
+                        reason_code = request.Mode == "video" ? "video_title_id"
+                            : (!string.IsNullOrWhiteSpace(entry.Track) && !string.IsNullOrWhiteSpace(entry.Artist)
+                                ? "metadata_available" : "metadata_incomplete")
+                    });
+                if (!string.Equals(
+                        Path.GetFullPath(file),
+                        Path.GetFullPath(target),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    target = EnsureUniquePath(target);
+                    File.Move(file, target);
+                    AppLogger.Info(
+                        $"ファイル名を変更しました: {Path.GetFileName(file)} -> " +
+                        $"{Path.GetFileName(target)}");
+                    AppLogger.Event(
+                        "naming.renamed",
+                        "ダウンロードファイルの名前を変更しました。",
+                        new { old_name = Path.GetFileName(file), new_name = Path.GetFileName(target) });
+                    file = target;
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Event(
+                    "naming.failed",
+                    "ダウンロードファイルの命名または名前変更に失敗しました。",
+                    new
+                    {
+                        original_name = Path.GetFileName(file),
+                        exception_type = ex.GetType().FullName,
+                        error = ex.Message,
+                        status = "failed",
+                        reason_code = "filename_resolution_failed"
+                    },
+                    level: "ERROR");
+                throw;
             }
 
             downloaded.Add((file, entry));
+            request.SavedFiles.Add(file);
         }
 
         if (request.Mode == "audio")
         {
-            foreach ((string file, MediaEntry entry) in downloaded)
+            try
             {
-                try
+                foreach ((string file, MediaEntry entry) in downloaded)
                 {
-                    await PostProcessAudioAsync(
-                        request, file, entry, config, ct).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    AppLogger.Warn($"音声の後処理に失敗しました: {file}: {ex.Message}");
+                    try
+                    {
+                        await PostProcessAudioAsync(
+                            request, file, entry, config, ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLogger.Event(
+                            "audio.postprocess.failed",
+                            "音声の後処理に失敗しました。",
+                            new { file = Path.GetFileName(file), exception_type = ex.GetType().FullName, error = ex.Message },
+                            level: "WARN");
+                        AppLogger.Warn($"音声の後処理に失敗しました: {file}: {ex.Message}");
+                    }
                 }
             }
-
-            CleanupEmbedThumbnails(config, outputDir);
+            finally
+            {
+                int removedThumbnails = CleanupEmbedThumbnails(config, outputDir);
+                if (config.EmbedAlbumArt && !config.Thumbnails)
+                {
+                    AppLogger.Event(
+                        "thumbnail.cleanup",
+                        "アルバムアート埋め込み後の一時サムネイルを整理しました。",
+                        new { deleted_file_count = removedThumbnails });
+                }
+            }
         }
 
         AppLogger.Info("ダウンロード処理が完了しました。");
@@ -513,11 +773,71 @@ public sealed class YtDlpBackend : IDownloadBackend
         return arguments;
     }
 
+    private static async Task<ExtractionResult> ExtractWithEventsAsync(
+        string url,
+        string? playlistItem,
+        AppConfig config,
+        IReadOnlyList<string> extraArgs,
+        string dlId,
+        CancellationToken ct)
+    {
+        AppLogger.Event(
+            "metadata.started",
+            "ダウンロード対象のメタデータ取得を開始します。",
+            new { url, playlist_item = playlistItem });
+        try
+        {
+            ExtractionResult result = await ExtractAsync(
+                    url, playlistItem, config, extraArgs, dlId, ct)
+                .ConfigureAwait(false);
+            AppLogger.Event(
+                "metadata.completed",
+                "ダウンロード対象のメタデータを取得しました。",
+                new
+                {
+                    kind = result.IsPlaylist ? "list" : "single",
+                    title = result.Title,
+                    video_id = result.Id,
+                    entry_count = result.Entries.Count,
+                    playlist_count = result.PlaylistCount,
+                    source_url = url,
+                    original_title = result.Title,
+                    uploader = result.Uploader,
+                    entries = result.Entries.Select(entry => new
+                    {
+                        video_id = entry.Id,
+                        original_title = entry.Title,
+                        uploader = entry.Uploader,
+                        has_track = !string.IsNullOrWhiteSpace(entry.Track),
+                        track = entry.Track,
+                        has_artist = !string.IsNullOrWhiteSpace(entry.Artist),
+                        artist = entry.Artist
+                    }).ToArray()
+                });
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            AppLogger.Event("metadata.cancelled", "メタデータ取得がキャンセルされました。", level: "WARN");
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Event(
+                "metadata.failed",
+                "ダウンロード対象のメタデータ取得に失敗しました。",
+                new { exception_type = ex.GetType().FullName, error = ex.Message },
+                level: "ERROR");
+            throw;
+        }
+    }
+
     private static async Task<ExtractionResult> ExtractAsync(
         string url,
         string? playlistItem,
         AppConfig config,
         IReadOnlyList<string> extraArgs,
+        string dlId,
         CancellationToken ct)
     {
         var arguments = new List<string>
@@ -546,7 +866,7 @@ public sealed class YtDlpBackend : IDownloadBackend
         arguments.Add(url);
 
         ProcessResult result = await RunProcessAsync(
-                ResolveYtDlp(config), arguments, progressCallback: null, ct: ct)
+                ResolveYtDlp(config), arguments, progressCallback: null, ct: ct, dlId: dlId)
             .ConfigureAwait(false);
         if (result.ExitCode != 0)
         {
@@ -770,19 +1090,60 @@ public sealed class YtDlpBackend : IDownloadBackend
         string? genre = null;
         if (config.GenreLookup && !missingName)
         {
-            genre = await _genreLookup
+            AppLogger.Event(
+                "genre.lookup.started",
+                "MusicBrainzのジャンル照合を開始します。",
+                new
+                {
+                    track = naming.Track,
+                    artist = naming.Artist,
+                    query = $"recording:\"{naming.Track}\" AND artistname:\"{naming.Artist}\""
+                });
+            var genreLookup = await _genreLookup
                 .LookupGenreAsync(naming.Track, naming.Artist, ct)
                 .ConfigureAwait(false);
+            genre = genreLookup.Genre;
             // "Music" はジャンルとして意味を成さないため、取得できなかったものとして扱う。
             if (string.Equals(genre, "Music", StringComparison.OrdinalIgnoreCase))
                 genre = null;
+            if (genreLookup.Failed)
+            {
+                AppLogger.Event(
+                    "genre.lookup.failed",
+                    "MusicBrainzのジャンル照合に失敗しました。",
+                    new
+                    {
+                        track = naming.Track,
+                        artist = naming.Artist,
+                        query = $"recording:\"{naming.Track}\" AND artistname:\"{naming.Artist}\"",
+                        exception_type = genreLookup.ExceptionType,
+                        error = genreLookup.Error,
+                    },
+                    level: "WARN");
+            }
+            else
+            {
+                AppLogger.Event(
+                    "genre.lookup.completed",
+                    genre is null ? "ジャンルは見つかりませんでした。" : "ジャンルを取得しました。",
+                    new { found = genre is not null, genre, applied = genre is not null && config.EmbedMetadata });
+            }
             if (genre is null)
                 IssueRecorder?.AddNoGenre(request.Url, fileName);
+        }
+        else
+        {
+            AppLogger.Event(
+                "genre.lookup.skipped",
+                "ジャンル照合をスキップしました。",
+                new { enabled = config.GenreLookup, missing_track_or_artist = missingName });
         }
 
         string? hash = null;
         if (config.RecordAudioHash)
-            hash = await CalculateAudioStreamHashAsync(file, config, ct).ConfigureAwait(false);
+            hash = await CalculateAudioStreamHashAsync(file, config, request.DlId, ct).ConfigureAwait(false);
+        if (!string.IsNullOrEmpty(hash))
+            request.AudioStreamHashes[file] = hash;
 
         var metadata = new Dictionary<string, string>(StringComparer.Ordinal);
         if (config.EmbedMetadata)
@@ -804,14 +1165,48 @@ public sealed class YtDlpBackend : IDownloadBackend
             metadata["AUDIO_STREAM_SHA256"] = hash;
 
         if (metadata.Count == 0)
+        {
+            AppLogger.Event(
+                "tagging.skipped",
+                "埋め込む音声タグがありません。",
+                new { file = fileName });
             return;
+        }
 
-        await EmbedAudioMetadataAsync(file, metadata, config, ct).ConfigureAwait(false);
+        AppLogger.Event(
+            "tagging.started",
+            "音声タグの埋め込みを開始します。",
+            new { stage = "ffmpeg_postprocess", file = fileName, fields = metadata.Keys.ToArray(), values = metadata });
+        try
+        {
+            bool tagged = await EmbedAudioMetadataAsync(
+                    file, metadata, config, request.DlId, ct)
+                .ConfigureAwait(false);
+            AppLogger.Event(
+                tagged ? "tagging.completed" : "tagging.failed",
+                tagged ? "音声タグの埋め込みが完了しました。" : "音声タグを埋め込めませんでした。",
+                new { stage = "ffmpeg_postprocess", file = fileName, fields = metadata.Keys.ToArray(), values = metadata },
+                level: tagged ? "INFO" : "WARN");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Event(
+                "tagging.failed",
+                "音声タグの埋め込み中にエラーが発生しました。",
+                new { stage = "ffmpeg_postprocess", file = fileName, exception_type = ex.GetType().FullName, error = ex.Message },
+                level: "ERROR");
+            throw;
+        }
     }
 
     private static async Task<string?> CalculateAudioStreamHashAsync(
         string file,
         AppConfig config,
+        string dlId,
         CancellationToken ct)
     {
         string? ffmpeg = ResolveFfmpeg(config);
@@ -828,7 +1223,7 @@ public sealed class YtDlpBackend : IDownloadBackend
             "-",
         };
 
-        ProcessResult result = await RunProcessAsync(ffmpeg, arguments, null, ct)
+        ProcessResult result = await RunProcessAsync(ffmpeg, arguments, null, ct, dlId)
             .ConfigureAwait(false);
         if (result.ExitCode != 0)
         {
@@ -842,15 +1237,16 @@ public sealed class YtDlpBackend : IDownloadBackend
         return match.Success ? match.Groups[1].Value.ToLowerInvariant() : null;
     }
 
-    private static async Task EmbedAudioMetadataAsync(
+    private static async Task<bool> EmbedAudioMetadataAsync(
         string file,
         IReadOnlyDictionary<string, string> metadata,
         AppConfig config,
+        string dlId,
         CancellationToken ct)
     {
         string? ffmpeg = ResolveFfmpeg(config);
         if (ffmpeg is null)
-            return;
+            return false;
 
         string directory = Path.GetDirectoryName(file) ?? ".";
         string temporary = Path.Combine(
@@ -876,17 +1272,18 @@ public sealed class YtDlpBackend : IDownloadBackend
 
         try
         {
-            ProcessResult result = await RunProcessAsync(ffmpeg, arguments, null, ct)
+            ProcessResult result = await RunProcessAsync(ffmpeg, arguments, null, ct, dlId)
                 .ConfigureAwait(false);
             if (result.ExitCode != 0)
             {
                 AppLogger.Warn(
                     $"音声メタデータの埋め込みに失敗しました: {file}: " +
-                    Tail(result.Stderr, 1000));
-                return;
+                    Tail(result.Stderr, 1000), dlId);
+                return false;
             }
 
             File.Move(temporary, file, overwrite: true);
+            return true;
         }
         finally
         {
@@ -902,11 +1299,12 @@ public sealed class YtDlpBackend : IDownloadBackend
         }
     }
 
-    private static void CleanupEmbedThumbnails(AppConfig config, string outputDir)
+    private static int CleanupEmbedThumbnails(AppConfig config, string outputDir)
     {
         if (!config.EmbedAlbumArt || config.Thumbnails)
-            return;
+            return 0;
 
+        int deletedFileCount = 0;
         foreach (string directory in new[] { outputDir, config.DownloadDir }
                      .Distinct(StringComparer.OrdinalIgnoreCase))
         {
@@ -923,6 +1321,7 @@ public sealed class YtDlpBackend : IDownloadBackend
                     try
                     {
                         File.Delete(file);
+                        deletedFileCount++;
                     }
                     catch (Exception ex)
                     {
@@ -931,6 +1330,7 @@ public sealed class YtDlpBackend : IDownloadBackend
                 }
             }
         }
+        return deletedFileCount;
     }
 
     private static (string? PlaylistItem, string DownloadUrl) ResolvePlaylistItemSelection(
@@ -1043,7 +1443,7 @@ public sealed class YtDlpBackend : IDownloadBackend
             && uri.AbsolutePath.TrimEnd('/').EndsWith("/watch", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string? VideoIdFromUrl(string url)
+    public static string? VideoIdFromUrl(string url)
     {
         Match match = Regex.Match(url, @"[?&]v=([^&#]+)");
         if (match.Success)
@@ -1162,7 +1562,8 @@ public sealed class YtDlpBackend : IDownloadBackend
         string fileName,
         IReadOnlyList<string> arguments,
         Action<DownloadProgress>? progressCallback,
-        CancellationToken ct)
+        CancellationToken ct,
+        string? dlId = null)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -1199,7 +1600,7 @@ public sealed class YtDlpBackend : IDownloadBackend
             else if (eventArgs.Data.Contains("[download]", StringComparison.Ordinal)
                      && eventArgs.Data.Contains('%'))
             {
-                AppLogger.Info(eventArgs.Data.Trim());
+                // Progress is intentionally not logged line-by-line; keep the callback/UI update only.
                 DownloadProgress? progress = ParseProgress(eventArgs.Data);
                 if (progress is not null)
                     progressCallback?.Invoke(progress);
@@ -1213,7 +1614,11 @@ public sealed class YtDlpBackend : IDownloadBackend
 
             stderr.AppendLine(eventArgs.Data);
             if (!string.IsNullOrWhiteSpace(eventArgs.Data))
-                AppLogger.Warn(eventArgs.Data.Trim());
+                AppLogger.Event(
+                    "process.stderr",
+                    eventArgs.Data.Trim(),
+                    level: "WARN",
+                    dlId: dlId);
         };
 
         try

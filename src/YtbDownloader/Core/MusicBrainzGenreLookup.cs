@@ -2,7 +2,6 @@ using System.Net.Http;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using YtbDownloader.Logging;
 
 namespace YtbDownloader.Core;
 
@@ -16,7 +15,8 @@ public sealed class MusicBrainzGenreLookup
     private static readonly object RateLock = new();
     private static DateTime _lastRequestUtc = DateTime.MinValue;
 
-    private readonly Dictionary<string, string?> _cache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, (string? Genre, bool Failed, string? Error, string? ExceptionType)> _cache =
+        new(StringComparer.OrdinalIgnoreCase);
 
     private static HttpClient CreateClient()
     {
@@ -26,18 +26,24 @@ public sealed class MusicBrainzGenreLookup
         return client;
     }
 
-    public async Task<string?> LookupGenreAsync(
+    public async Task<(
+        string? Genre,
+        bool Failed,
+        string? Error,
+        string? ExceptionType)> LookupGenreAsync(
         string track,
         string artist,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(track) || string.IsNullOrWhiteSpace(artist))
-            return null;
+            return (null, false, null, null);
 
         string cacheKey = $"{track}\u001f{artist}";
         lock (_cache)
         {
-            if (_cache.TryGetValue(cacheKey, out string? cached))
+            if (_cache.TryGetValue(
+                    cacheKey,
+                    out (string? Genre, bool Failed, string? Error, string? ExceptionType) cached))
                 return cached;
         }
 
@@ -56,18 +62,39 @@ public sealed class MusicBrainzGenreLookup
                 string? genre = await RecordingGenreAsync(detail.RootElement, ct).ConfigureAwait(false);
                 if (!string.IsNullOrEmpty(genre))
                 {
-                    lock (_cache) _cache[cacheKey] = genre;
-                    return genre;
+                    var result = (
+                        Genre: (string?)genre,
+                        Failed: false,
+                        Error: (string?)null,
+                        ExceptionType: (string?)null);
+                    lock (_cache) _cache[cacheKey] = result;
+                    return result;
                 }
             }
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Only caller-requested cancellation propagates; HttpClient timeouts are lookup failures.
+            throw;
+        }
         catch (Exception ex)
         {
-            AppLogger.Warn($"MusicBrainz のジャンル照合に失敗しました: {ex.Message}");
+            var failed = (
+                Genre: (string?)null,
+                Failed: true,
+                Error: ex.Message,
+                ExceptionType: ex.GetType().FullName);
+            lock (_cache) _cache[cacheKey] = failed;
+            return failed;
         }
 
-        lock (_cache) _cache[cacheKey] = null;
-        return null;
+        var notFound = (
+            Genre: (string?)null,
+            Failed: false,
+            Error: (string?)null,
+            ExceptionType: (string?)null);
+        lock (_cache) _cache[cacheKey] = notFound;
+        return notFound;
     }
 
     private static async Task<JsonDocument> GetJsonAsync(string url, CancellationToken ct)

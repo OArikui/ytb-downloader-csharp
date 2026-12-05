@@ -40,8 +40,8 @@ publish 済み exe で `--version` / `--help` / 実ダウンロード / トレ�
 `v*` タグを push すると、GitHub Actions（`.github/workflows/release.yml`）が自動でビルドと同梱を行います。
 
 ```powershell
-git tag v0.1.9
-git push origin v0.1.9
+git tag v0.3.3
+git push origin v0.3.3
 ```
 
 CI の処理内容:
@@ -54,7 +54,7 @@ CI の処理内容:
 6. GitHub Release を作成し、zip・インストーラとチェックサムを添付
 
 - 成果物: `YtbDownloader-vX.Y.Z-win-x64.zip`（ポータブル版）と `YtbDownloader-vX.Y.Z-win-x64-Setup.exe`（インストーラ版）
-- ハイフン付きタグ（例: `v0.2.0-beta.1`）は prerelease として公開
+- ハイフン付きタグ（例: `v0.3.3-beta.1`）は prerelease として公開
 - `yt-dlp` / `ffmpeg` は同梱しません。PATH 上に置くか、`config.toml` の `yt_dlp_location` / `ffmpeg_location` で指定してください
 - zip 内の `start-tray.bat` は同じ階層の `YtbDownloader.exe` を起動します
 
@@ -69,9 +69,15 @@ CI の処理内容:
 
 ```powershell
 # publish 成果物を dist\stage に揃えてから
-ISCC.exe /DAppVersion=0.2.1 installer\YtbDownloader.iss
-# -> dist\YtbDownloader-v0.2.1-win-x64-Setup.exe
+ISCC.exe /DAppVersion=0.3.3 installer\YtbDownloader.iss
+# -> dist\YtbDownloader-v0.3.3-win-x64-Setup.exe
 ```
+
+## ログ
+
+`log_dir` に同じ実行セッションの `.log` と `.jsonl` を出力します。`.log` は人間向け、`.jsonl` は1行1イベントの構造化ログです。JSONL の各レコードには `timestamp`（UTC）、`level`、`dl_id`、`event`、`message`、`data` を含みます。ダウンロード要求ごとに `dl_id` を発行し、トレイのタイトル先行取得とダウンロード本体を同じIDで追跡します。
+
+イベントはダウンロードの開始／完了／失敗、メタデータ取得、ファイル命名、ジャンル照合、変換、サムネイル、タグ付けを記録します。URL内のユーザー名・パスワード等の認証情報、Authorization／Cookie系ヘッダー、および秘密キー名に一致するクエリ値・構造化データ値を、`.log` と `.jsonl` の書き込み直前にマスキングします。YouTube動画の識別・再生位置に必要な `v` / `list` / `index` / `t` は保持し、秘密パラメータ `lsig` 等は伏せます。秘密キー名は完全一致で判定し、通常の `exit_code` / `author` / `state` 等は保持します。
 
 ## スモークテスト
 

@@ -10,6 +10,9 @@ public sealed record DownloadFailure(string Url, string? Title, string? Reason);
 
 public sealed class DownloadRequest
 {
+    /// <summary>ログをダウンロード要求単位で相関付ける一意ID。</summary>
+    public string DlId { get; init; } = Guid.NewGuid().ToString("N");
+
     private readonly object _failuresLock = new();
     private readonly List<DownloadFailure> _failures = [];
 
@@ -23,6 +26,10 @@ public sealed class DownloadRequest
     public bool Done { get; set; }
     public bool Skipped { get; set; }
     public string? Error { get; set; }
+
+    /// <summary>正常に保存できた出力ファイルと、取得済みのハッシュ。</summary>
+    public List<string> SavedFiles { get; } = [];
+    public Dictionary<string, string> AudioStreamHashes { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>取得できなかった項目の一覧(スレッドセーフなスナップショット)。</summary>
     public IReadOnlyList<DownloadFailure> Failures
