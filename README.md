@@ -40,8 +40,8 @@ publish 済み exe で `--version` / `--help` / 実ダウンロード / トレ�
 `v*` タグを push すると、GitHub Actions（`.github/workflows/release.yml`）が自動でビルドと同梱を行います。
 
 ```powershell
-git tag v0.6.0
-git push origin v0.6.0
+git tag v0.7.0
+git push origin v0.7.0
 ```
 
 CI の処理内容:
@@ -54,7 +54,7 @@ CI の処理内容:
 6. GitHub Release を作成し、zip・インストーラとチェックサムを添付
 
 - 成果物: `YtbDownloader-vX.Y.Z-win-x64.zip`（ポータブル版）と `YtbDownloader-vX.Y.Z-win-x64-Setup.exe`（インストーラ版）
-- ハイフン付きタグ（例: `v0.6.0-beta.1`）は prerelease として公開
+- ハイフン付きタグ（例: `v0.7.0-beta.1`）は prerelease として公開
 - `yt-dlp` / `ffmpeg` は同梱しません。PATH 上に置くか、`config.toml` の `yt_dlp_location` / `ffmpeg_location` で指定してください
 - zip 内の `start-tray.bat` は同じ階層の `YtbDownloader.exe` を起動します
 
@@ -69,8 +69,8 @@ CI の処理内容:
 
 ```powershell
 # publish 成果物を dist\stage に揃えてから
-ISCC.exe /DAppVersion=0.6.0 installer\YtbDownloader.iss
-# -> dist\YtbDownloader-v0.6.0-win-x64-Setup.exe
+ISCC.exe /DAppVersion=0.7.0 installer\YtbDownloader.iss
+# -> dist\YtbDownloader-v0.7.0-win-x64-Setup.exe
 ```
 
 ## ログ
@@ -144,6 +144,22 @@ audio モードでは、`track` と `artist` のメタデータが両方取得�
 同じ名前のサイドカーファイルも隔離先へ追随させます。
 `_needs_review` を作成できない場合は、通常保存先へ残さず
 `_needs_review_failed/` へ退避し、manifest の `current_file` に実際の場所を記録します。
+
+### ジャンル
+
+`genre_lookup = true` の場合、命名が確定した曲について MusicBrainz でジャンルを照合します。
+取得できた場合だけジャンルタグへ入れ、取得できない場合や照合に失敗した場合は空欄にします。
+`Music` のようなカテゴリ名はジャンルとして入れません。yt-dlp がカテゴリから埋めた
+`Music` も、後処理で明示的に消します。照合条件・結果・理由コード
+（`genre_not_found` / `genre_lookup_failed`）はログへ記録します。
+
+`quarantine_genre_not_found = true` にすると、ジャンルを取得できなかった曲
+（`genre_not_found` と照合失敗の `genre_lookup_failed` の両方）を
+`_needs_review/` へ隔離し、manifest を保存します。既定は `false` で、命名が確定した曲は
+ジャンル空欄のまま通常保存先へ入ります。`embed_metadata = false` の場合はタグを
+書かないためジャンル照合自体を行わず、この設定でも隔離しません。
+`genre_lookup = false` の場合も隔離しません。ただし、yt-dlp が埋めた `Music` の
+クリアに失敗した場合は、設定によらず隔離して通常保存先へ残しません。
 
 ### トレイのキュー
 

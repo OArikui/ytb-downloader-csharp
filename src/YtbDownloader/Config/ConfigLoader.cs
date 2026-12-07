@@ -89,6 +89,7 @@ public static class ConfigLoader
             AudioBitDepth = audioBitDepth,
             AudioSampleRate = audioSampleRate,
             GenreLookup = GetBool(table, "genre_lookup", true),
+            QuarantineGenreNotFound = GetBool(table, "quarantine_genre_not_found", false),
             RecordAudioHash = GetBool(table, "record_audio_hash", true),
         };
     }
