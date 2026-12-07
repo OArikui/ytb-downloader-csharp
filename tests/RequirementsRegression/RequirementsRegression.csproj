@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- WPF 抜きで命名・隔離・CLI の回帰確認を実行する。 -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\..\src\YtbDownloader\VersionInfo.cs" Link="VersionInfo.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Core\NamingService.cs" Link="NamingService.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Core\QuarantineService.cs" Link="QuarantineService.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Cli\CliOptions.cs" Link="CliOptions.cs" />
+  </ItemGroup>
+</Project>

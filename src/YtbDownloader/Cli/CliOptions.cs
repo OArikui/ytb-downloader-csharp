@@ -6,6 +6,7 @@ public sealed record CliOptions
     public string? Mode { get; init; } // video|audio
     public string? ConfigPath { get; init; }
     public string? LinkListPath { get; init; }
+    public string? QuarantinePath { get; init; }
     public bool Tray { get; init; }
     public bool ShowHelp { get; init; }
     public bool ShowVersion { get; init; }
@@ -19,6 +20,7 @@ public sealed record CliOptions
         YTB downloader (C#)
         Usage:
           YtbDownloader [URL] [--mode audio|video] [--config PATH] [--linklist PATH] [--tray]
+          YtbDownloader --quarantine PATH [--config PATH]
           YtbDownloader --help
           YtbDownloader --version
 
@@ -26,6 +28,7 @@ public sealed record CliOptions
           --mode audio|video   Download mode (default: config default_mode)
           --config PATH        config.toml path (default: config.toml next to the exe)
           --linklist PATH      JSON link list (array of URL strings or {url, mode})
+          --quarantine PATH    Move a file into downloads/_needs_review with a manifest
           --tray               Start the tray application
           --help, -h           Show this help
           --version            Show version
@@ -53,6 +56,33 @@ public sealed record CliOptions
             if (arg is "--version" or "-V")
             {
                 options = options with { ShowVersion = true };
+                continue;
+            }
+            if (arg == "--quarantine")
+            {
+                if (options.QuarantinePath is not null)
+                {
+                    options = options with { Error = "--quarantine が複数指定されています。" };
+                }
+                else if (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                {
+                    options = options with { Error = "--quarantine の値がありません。" };
+                }
+                else
+                {
+                    options = options with { QuarantinePath = args[++i] };
+                }
+                continue;
+            }
+            if (arg.StartsWith("--quarantine=", StringComparison.Ordinal))
+            {
+                string value = arg["--quarantine=".Length..];
+                if (options.QuarantinePath is not null)
+                    options = options with { Error = "--quarantine が複数指定されています。" };
+                else if (string.IsNullOrWhiteSpace(value))
+                    options = options with { Error = "--quarantine の値がありません。" };
+                else
+                    options = options with { QuarantinePath = value };
                 continue;
             }
             if (arg == "--tray")
@@ -127,10 +157,20 @@ public sealed record CliOptions
 
         if (options.Url is not null && options.LinkListPath is not null)
             options = options with { Error = "URLと --linklist は同時に指定できません。" };
+        if (options.QuarantinePath is not null
+            && (options.Url is not null || options.LinkListPath is not null
+                || options.Mode is not null || options.Tray))
+        {
+            options = options with
+            {
+                Error = "--quarantine は URL、--linklist、--mode、--tray と同時に指定できません。",
+            };
+        }
         if (options.Mode is not null && options.Mode is not ("audio" or "video"))
             options = options with { Error = $"不正なモードです:{options.Mode}" };
         if (options.ExtraArgs.Count > 0
-            && (options.Url is not null || options.LinkListPath is not null))
+            && (options.Url is not null || options.LinkListPath is not null
+                || options.QuarantinePath is not null))
         {
             options = options with
             {

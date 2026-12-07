@@ -1,18 +1,36 @@
-using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 
 namespace YtbDownloader.Core;
 
-public sealed record AudioName(
-    string Filename,
-    string Track,
-    string Artist,
-    string AlbumArtist,
-    bool Cover);
+/// <summary>
+/// 音声ファイル名の決定結果。track / artist のメタデータが両方ある場合だけ
+/// <see cref="Status"/> が ok になり、欠けた場合は推測せず needs_review になる。
+/// </summary>
+public sealed record NamingDecision(
+    string? Filename,
+    string Status,
+    IReadOnlyList<string> Reasons,
+    string? Track,
+    string? Artist,
+    string? VideoId,
+    string? SourceUrl,
+    string OriginalTitle,
+    string Uploader)
+{
+    public bool IsOk => Status == "ok";
+}
 
 public static class NamingService
 {
+    public const string StatusOk = "ok";
+    public const string StatusNeedsReview = "needs_review";
+    public const string ReasonMissingTrack = "metadata_missing_track";
+    public const string ReasonMissingArtist = "metadata_missing_artist";
+
+    // Windows のファイル名上限に対して、拡張子と衝突時の連番分の余裕を残す。
+    private const int MaxFilenameStemLength = 200;
+
     private static readonly Regex InvalidFilenameChars = new(
         @"[<>:""/\\|?*\x00-\x1f]", RegexOptions.Compiled);
 
@@ -23,56 +41,13 @@ public static class NamingService
         @"\b(?:feat(?:uring)?\.?|ft\.?)\s*",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    private static readonly Regex ParenthesizedFeatPattern = new(
+        @"\(\s*(?:feat(?:uring)?\.?|ft\.?)\s*([^()]*)\)",
+        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
     private static readonly Regex RemixPattern = new(
         @"\(([^()]*(?:remix|mix)[^()]*)\)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-    private static readonly Regex CoverPattern = new(
-        @"歌ってみた|cover|カバー",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-    private static readonly Regex CoverByPattern = new(
-        @"(?:covered\s+by|cover\s+by)\s*[:：]?\s*(.+)$",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-    private static readonly Regex CoverSungPattern = new(
-        @"歌ってみた\s*[:：]\s*(.+)$",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-    private static readonly Regex ArtistSeparator = new(
-        @"\s+-\s+", RegexOptions.Compiled);
-
-    private static readonly Regex TrailingNoise = new(
-        @"\s*[\[(（【].*?(?:official|music video|lyric video|lyrics|mv|pv|高音質|公式|オフィシャル|歌詞).*?[\])）】]\s*$",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-    private static readonly Regex LeadingBracket = new(
-        @"^[【\[(（].*?[】\])）]\s*", RegexOptions.Compiled);
-
-    private static readonly Regex TrailingOfficial = new(
-        @"\s*[-/|]\s*(?:official|lyrics?|music video|mv)\s*$",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-    private static readonly Regex CoverBySplit = new(
-        @"\s*[/|｜]?\s*(?:covered|cover)\s+by\s+",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-    private static readonly Regex CoverBracket = new(
-        @"[\[(（【]\s*(?:歌ってみた|cover|カバー)\s*[\])）】]",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-    private static readonly Regex CoverTrailing = new(
-        @"\s+(?:歌ってみた|カバー)\s*$",
-        RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-
-    private static readonly Regex CoverArtistSplit = new(
-        @"\s*[/|｜]\s*|\s+-\s+", RegexOptions.Compiled);
-
-    private static readonly Regex CoverArtistLeadingTrim = new(
-        @"^[\[【（(\])）】\s]+", RegexOptions.Compiled);
-
-    private static readonly Regex CoverArtistTrailingTrim = new(
-        @"[\])）】]+$", RegexOptions.Compiled);
 
     private static readonly HashSet<string> ReservedNames = new(
         new[]
@@ -95,7 +70,9 @@ public static class NamingService
         string stem = value.Split('.')[0];
         if (ReservedNames.Contains(stem))
             value = "_" + value;
-        return value;
+        if (value.Length > MaxFilenameStemLength)
+            value = Truncate(value, MaxFilenameStemLength).TrimEnd(' ', '.');
+        return value.Length == 0 ? "untitled" : value;
     }
 
     public static string NormalizeFeat(string text)
@@ -107,6 +84,17 @@ public static class NamingService
 
     public static (string Track, string Feat) ExtractFeat(string text)
     {
+        Match parenthesized = ParenthesizedFeatPattern.Match(text);
+        if (parenthesized.Success)
+        {
+            string featArtists = Whitespace.Replace(parenthesized.Groups[1].Value, " ").Trim();
+            string track = Whitespace.Replace(
+                text.Remove(parenthesized.Index, parenthesized.Length), " ").Trim();
+            return featArtists.Length == 0
+                ? (track, "")
+                : (track, $"(feat. {featArtists})");
+        }
+
         text = NormalizeFeat(text);
         Match match = Regex.Match(
             text,
@@ -115,162 +103,143 @@ public static class NamingService
         if (!match.Success)
             return (text.Trim(), "");
 
-        string featArtists = match.Groups[1].Value.Trim();
-        string track = text[..match.Index].Trim();
-        if (featArtists.StartsWith('('))
-            featArtists = featArtists[1..];
-        if (featArtists.EndsWith(')'))
-            featArtists = featArtists[..^1];
-        return (track, $"(feat. {featArtists})");
+        string artists = match.Groups[1].Value.Trim().Trim('(', ')').Trim();
+        string baseTrack = text[..match.Index].Trim().TrimEnd('(').Trim();
+        return artists.Length == 0
+            ? (baseTrack, "")
+            : (baseTrack, $"(feat. {artists})");
     }
 
     public static (string Track, List<string> Remixes) ExtractRemixes(string text)
     {
         var remixes = RemixPattern.Matches(text)
-            .Select(match => $"({match.Groups[1].Value.Trim()})")
+            .Select(match => $"({Whitespace.Replace(match.Groups[1].Value, " ").Trim()})")
             .ToList();
         string remaining = RemixPattern.Replace(text, "");
         remaining = Whitespace.Replace(remaining, " ").Trim();
         return (remaining, remixes);
     }
 
-    public static bool IsCover(string title) => CoverPattern.IsMatch(title ?? "");
-
-    private static string CleanTrackTitle(string title)
-    {
-        title = TrailingNoise.Replace(title, "");
-        title = LeadingBracket.Replace(title, "");
-        title = TrailingOfficial.Replace(title, "");
-        return Whitespace.Replace(title, " ").Trim(' ', '-', '/', '|');
-    }
-
-    private static string ExtractCoverArtist(string title, string uploader)
-    {
-        Match match = CoverByPattern.Match(title);
-        if (!match.Success)
-            match = CoverSungPattern.Match(title);
-
-        if (match.Success)
-        {
-            string artist = match.Groups[1].Value.Trim();
-            Match split = CoverArtistSplit.Match(artist);
-            if (split.Success)
-                artist = artist[..split.Index];
-
-            artist = CoverArtistLeadingTrim.Replace(artist, "");
-            artist = CoverArtistTrailingTrim.Replace(artist, "").Trim();
-            if (artist.Length > 0)
-                return artist;
-        }
-
-        return (uploader ?? "").Trim();
-    }
-
-    private static (string Track, string Artist) ParseTitle(string title, string uploader)
-    {
-        string clean = CleanTrackTitle(title);
-        if (clean.Length == 0)
-            return ("", "");
-
-        if (IsCover(title))
-        {
-            string artist = ExtractCoverArtist(title, uploader);
-            string track = clean;
-
-            Match split = CoverBySplit.Match(track);
-            if (split.Success)
-                track = track[..split.Index];
-
-            track = CoverBracket.Replace(track, "");
-            track = CoverTrailing.Replace(track, "");
-            track = Whitespace.Replace(track, " ").Trim(' ', '-', '/', '|');
-            if (track.Length == 0)
-                track = clean;
-            return (track, artist);
-        }
-
-        Match separator = ArtistSeparator.Match(clean);
-        if (separator.Success)
-        {
-            string first = clean[..separator.Index].Trim();
-            string second = clean[(separator.Index + separator.Length)..].Trim();
-            if (first.Length > 0 && second.Length > 0)
-                return (second, first); // 「アーティスト - 曲名」を優先
-        }
-
-        return (clean, (uploader ?? "").Trim());
-    }
-
-    public static AudioName BuildAudioName(
+    /// <summary>
+    /// メタデータだけで命名を決定する。原タイトルと uploader は調査用の
+    /// 原情報として保持するだけで、track / artist の推測には使わない。
+    /// </summary>
+    public static NamingDecision BuildAudioName(
         string title,
         string uploader,
         string? metadataTrack,
-        string? metadataArtist)
+        string? metadataArtist,
+        string? videoId = null,
+        string? sourceUrl = null)
     {
-        title = (title ?? "").Trim();
-        uploader = (uploader ?? "").Trim();
-        metadataTrack = (metadataTrack ?? "").Trim();
-        metadataArtist = (metadataArtist ?? "").Trim();
+        string originalTitle = (title ?? "").Trim();
+        string originalUploader = (uploader ?? "").Trim();
+        string? track = NullIfWhiteSpace(metadataTrack);
+        string? artist = NullIfWhiteSpace(metadataArtist);
 
-        bool cover = IsCover(title);
-        string originalArtist = metadataArtist;
+        var reasons = new List<string>();
+        if (track is null)
+            reasons.Add(ReasonMissingTrack);
+        if (artist is null)
+            reasons.Add(ReasonMissingArtist);
 
-        string track;
-        string artist;
-        if (metadataTrack.Length > 0 && metadataArtist.Length > 0)
+        if (reasons.Count > 0)
         {
-            track = metadataTrack;
-            artist = metadataArtist;
-        }
-        else
-        {
-            (track, artist) = ParseTitle(title, uploader);
-        }
-
-        if (metadataTrack.Length > 0)
-            track = metadataTrack;
-        if (metadataArtist.Length > 0 && !cover)
-            artist = metadataArtist;
-        if (cover)
-            artist = ExtractCoverArtist(title, uploader);
-
-        if (track.Length == 0)
-        {
-            return new AudioName(
-                SanitizeFilename(title),
-                title,
+            return new NamingDecision(
+                null,
+                StatusNeedsReview,
+                reasons,
+                track,
                 artist,
-                originalArtist,
-                cover);
+                NullIfWhiteSpace(videoId),
+                NullIfWhiteSpace(sourceUrl),
+                originalTitle,
+                originalUploader);
         }
 
-        track = CleanTrackTitle(track);
-        (track, var remixes) = ExtractRemixes(track);
-        (track, string feat) = ExtractFeat(track);
+        string normalizedArtist = Whitespace.Replace(artist!, " ").Trim();
+        (normalizedArtist, string artistFeat) = ExtractFeat(normalizedArtist);
+        normalizedArtist = Whitespace.Replace(normalizedArtist, " ").Trim();
+        (string baseTrack, List<string> remixes) = ExtractRemixes(track!);
+        (baseTrack, string feat) = ExtractFeat(baseTrack);
+        feat = MergeFeat(feat, artistFeat);
+        baseTrack = Whitespace.Replace(baseTrack, " ").Trim();
 
-        var parts = new List<string> { track };
+        if (baseTrack.Length == 0 || normalizedArtist.Length == 0)
+        {
+            return new NamingDecision(
+                null,
+                StatusNeedsReview,
+                [baseTrack.Length == 0 ? ReasonMissingTrack : ReasonMissingArtist],
+                track,
+                artist,
+                NullIfWhiteSpace(videoId),
+                NullIfWhiteSpace(sourceUrl),
+                originalTitle,
+                originalUploader);
+        }
+
+        var suffixParts = new List<string>();
         if (feat.Length > 0)
-            parts.Add(feat);
-        parts.AddRange(remixes);
-        if (cover)
-            parts.Add("(Cover)");
+            suffixParts.Add(feat);
+        suffixParts.AddRange(remixes);
+        string suffix = suffixParts.Count == 0
+            ? $" - {normalizedArtist}"
+            : $" {string.Join(" ", suffixParts)} - {normalizedArtist}";
 
-        string filename = string.Join(" ", parts.Where(part => part.Length > 0));
-        if (artist.Length > 0)
-            filename = $"{filename} - {artist}";
+        string filename = baseTrack + suffix;
+        if (filename.Length > MaxFilenameStemLength)
+        {
+            int trackLength = Math.Max(1, MaxFilenameStemLength - suffix.Length);
+            filename = Truncate(baseTrack, trackLength).TrimEnd() + suffix;
+        }
 
-        return new AudioName(
+        return new NamingDecision(
             SanitizeFilename(filename),
-            track,
-            artist,
-            originalArtist,
-            cover);
+            StatusOk,
+            [],
+            baseTrack,
+            normalizedArtist,
+            NullIfWhiteSpace(videoId),
+            NullIfWhiteSpace(sourceUrl),
+            originalTitle,
+            originalUploader);
     }
 
     public static string BuildVideoName(string title, string id)
     {
-        title = string.IsNullOrEmpty(title) ? "untitled" : title;
-        id = string.IsNullOrEmpty(id) ? "unknown" : id;
-        return SanitizeFilename($"{title} [{id}]");
+        title = string.IsNullOrWhiteSpace(title) ? "untitled" : title.Trim();
+        id = string.IsNullOrWhiteSpace(id) ? "unknown" : id.Trim();
+        string suffix = $" [{id}]";
+        string sanitizedTitle = SanitizeFilename(title);
+        int titleLength = Math.Max(1, MaxFilenameStemLength - suffix.Length);
+        return Truncate(sanitizedTitle, titleLength).TrimEnd(' ', '.') + suffix;
+    }
+
+    private static string MergeFeat(string first, string second)
+    {
+        if (first.Length == 0)
+            return second;
+        if (second.Length == 0)
+            return first;
+        string firstArtists = first["(feat. ".Length..^1];
+        string secondArtists = second["(feat. ".Length..^1];
+        return $"(feat. {firstArtists}, {secondArtists})";
+    }
+
+    private static string Truncate(string value, int maxLength)
+    {
+        if (value.Length <= maxLength)
+            return value;
+        int length = Math.Max(0, maxLength);
+        if (length > 0 && char.IsHighSurrogate(value[length - 1]))
+            length--;
+        return value[..length];
+    }
+
+    private static string? NullIfWhiteSpace(string? value)
+    {
+        string trimmed = (value ?? "").Trim();
+        return trimmed.Length == 0 ? null : trimmed;
     }
 }

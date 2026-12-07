@@ -40,8 +40,8 @@ publish 済み exe で `--version` / `--help` / 実ダウンロード / トレ�
 `v*` タグを push すると、GitHub Actions（`.github/workflows/release.yml`）が自動でビルドと同梱を行います。
 
 ```powershell
-git tag v0.5.0
-git push origin v0.5.0
+git tag v0.6.0
+git push origin v0.6.0
 ```
 
 CI の処理内容:
@@ -54,7 +54,7 @@ CI の処理内容:
 6. GitHub Release を作成し、zip・インストーラとチェックサムを添付
 
 - 成果物: `YtbDownloader-vX.Y.Z-win-x64.zip`（ポータブル版）と `YtbDownloader-vX.Y.Z-win-x64-Setup.exe`（インストーラ版）
-- ハイフン付きタグ（例: `v0.5.0-beta.1`）は prerelease として公開
+- ハイフン付きタグ（例: `v0.6.0-beta.1`）は prerelease として公開
 - `yt-dlp` / `ffmpeg` は同梱しません。PATH 上に置くか、`config.toml` の `yt_dlp_location` / `ffmpeg_location` で指定してください
 - zip 内の `start-tray.bat` は同じ階層の `YtbDownloader.exe` を起動します
 
@@ -69,8 +69,8 @@ CI の処理内容:
 
 ```powershell
 # publish 成果物を dist\stage に揃えてから
-ISCC.exe /DAppVersion=0.5.0 installer\YtbDownloader.iss
-# -> dist\YtbDownloader-v0.5.0-win-x64-Setup.exe
+ISCC.exe /DAppVersion=0.6.0 installer\YtbDownloader.iss
+# -> dist\YtbDownloader-v0.6.0-win-x64-Setup.exe
 ```
 
 ## ログ
@@ -93,11 +93,11 @@ powershell -ExecutionPolicy Bypass -File .\scripts\smoke-test.ps1
 |---|---|
 | Queue | 実装済み（FIFO/priority/pause/resume/status、archive skip、例外継続、失敗の記録・通知） |
 | Clipboard | 実装済み（YouTube URL 抽出、末尾句読点除去） |
-| Core | 実装済み（yt-dlp 実行、playlist/index、部分失敗の継続、Python 版準拠の audio 命名、メタデータ、MusicBrainz、音声ハッシュ、403 診断） |
+| Core | 実装済み（yt-dlp 実行、playlist/index、部分失敗の継続、metadata-only audio 命名と隔離、メタデータ、MusicBrainz、音声ハッシュ、403 診断） |
 | TrayApp + ControlWindow | 実装済み（NotifyIcon、タイトル先行取得、単動画の優先実行、件数/進捗/速度表示、index 付きスクロール一覧、yt-dlp オプション透過） |
 | ToastWindow | 実装済み（自動 dismiss、実行中更新、ControlWindow 上に配置） |
 | Config | 実装済み（Tomlyn による TOML 読込、パス解決、型/値検証） |
-| Main/CLI | 実装済み（URL/--mode/--config/--linklist/--tray、env URL、アーカイブ事前スキップ、一部失敗を含む集計終了コード、トレイ起動時の yt-dlp オプション透過） |
+| Main/CLI | 実装済み（URL/--mode/--config/--linklist/--quarantine/--tray、env URL、アーカイブ事前スキップ、一部失敗を含む集計終了コード、トレイ起動時の yt-dlp オプション透過） |
 
 ## 使い方
 
@@ -118,6 +118,32 @@ powershell -ExecutionPolicy Bypass -File .\scripts\smoke-test.ps1
 .\scripts\start-tray.bat
 .\scripts\start-tray.bat PATH\config.toml   # 設定ファイルを明示指定する場合
 ```
+
+### 音声ファイルの命名と隔離
+
+audio モードでは、`track` と `artist` のメタデータが両方取得できた場合だけ
+`曲名 (feat. ○○) (○○Remix) - アーティスト` の規則で自動命名し、通常の保存先へ入れます。
+原タイトルや uploader から曲名・アーティストを推測することはありません。
+
+どちらかが欠けた場合は、`download_dir/_needs_review/` へ隔離し、同じ場所に
+`<video_id>.<item_id>.json` 形式の manifest を保存します。manifest には `dl_id`、
+`video_id`、`source_url`、原タイトル、uploader、取得できた `track` / `artist`、
+理由コード（`metadata_missing_track` / `metadata_missing_artist` 等）、現在の相対パス、
+プレイリスト情報、音声ストリームハッシュ（記録設定が有効な場合）を記録します。
+隔離はダウンロード失敗ではないため、通常の成功として扱います。download archive にも
+記録されるため、隔離ファイルや manifest を削除しても自動では再ダウンロードされません。
+
+誤って通常保存先へ入ったファイルは、手動で隔離できます。
+
+```powershell
+.\YtbDownloader.exe --quarantine "downloads\対象ファイル.mp3"
+```
+
+手動隔離でも manifest を作成します。手動隔離では字幕やサムネイル等の
+サイドカーファイルは自動では一緒に移動しません。ダウンロード時の命名隔離では、
+同じ名前のサイドカーファイルも隔離先へ追随させます。
+`_needs_review` を作成できない場合は、通常保存先へ残さず
+`_needs_review_failed/` へ退避し、manifest の `current_file` に実際の場所を記録します。
 
 ### トレイのキュー
 
