@@ -40,8 +40,8 @@ publish 済み exe で `--version` / `--help` / 実ダウンロード / トレ�
 `v*` タグを push すると、GitHub Actions（`.github/workflows/release.yml`）が自動でビルドと同梱を行います。
 
 ```powershell
-git tag v0.4.0
-git push origin v0.4.0
+git tag v0.5.0
+git push origin v0.5.0
 ```
 
 CI の処理内容:
@@ -54,7 +54,7 @@ CI の処理内容:
 6. GitHub Release を作成し、zip・インストーラとチェックサムを添付
 
 - 成果物: `YtbDownloader-vX.Y.Z-win-x64.zip`（ポータブル版）と `YtbDownloader-vX.Y.Z-win-x64-Setup.exe`（インストーラ版）
-- ハイフン付きタグ（例: `v0.4.0-beta.1`）は prerelease として公開
+- ハイフン付きタグ（例: `v0.5.0-beta.1`）は prerelease として公開
 - `yt-dlp` / `ffmpeg` は同梱しません。PATH 上に置くか、`config.toml` の `yt_dlp_location` / `ffmpeg_location` で指定してください
 - zip 内の `start-tray.bat` は同じ階層の `YtbDownloader.exe` を起動します
 
@@ -69,8 +69,8 @@ CI の処理内容:
 
 ```powershell
 # publish 成果物を dist\stage に揃えてから
-ISCC.exe /DAppVersion=0.4.0 installer\YtbDownloader.iss
-# -> dist\YtbDownloader-v0.4.0-win-x64-Setup.exe
+ISCC.exe /DAppVersion=0.5.0 installer\YtbDownloader.iss
+# -> dist\YtbDownloader-v0.5.0-win-x64-Setup.exe
 ```
 
 ## ログ

@@ -1,4 +1,5 @@
 using System.IO;
+using System.Reflection;
 using System.Windows.Threading;
 using YtbDownloader.Clipboard;
 using YtbDownloader.Config;
@@ -186,10 +187,18 @@ public sealed class TrayApp : IDisposable
 
     private static System.Drawing.Icon LoadTrayIcon()
     {
-        string path = Path.Combine(AppContext.BaseDirectory, "favicon.ico");
-        if (File.Exists(path))
-            return new System.Drawing.Icon(path);
-        return System.Drawing.SystemIcons.Application;
+        // favicon.ico から生成した、ApplicationIcon / installer と同じ
+        // 複数サイズアイコンを埋め込みリソースから読む。
+        // 外部ファイルの有無に依存しない。
+        Assembly assembly = typeof(TrayApp).Assembly;
+        using Stream stream = assembly.GetManifestResourceStream(
+                "YtbDownloader.favicon.ico")
+            ?? throw new InvalidOperationException(
+                "埋め込みトレイアイコンが見つかりません。");
+        using var icon = new System.Drawing.Icon(
+            stream,
+            WinForms.SystemInformation.SmallIconSize);
+        return (System.Drawing.Icon)icon.Clone();
     }
 
     private void OnClipboardDownload()
