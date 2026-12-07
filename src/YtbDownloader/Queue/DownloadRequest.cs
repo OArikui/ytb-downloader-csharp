@@ -29,6 +29,7 @@ public sealed class DownloadRequest
 
     /// <summary>正常に保存できた出力ファイルと、取得済みのハッシュ。</summary>
     public List<string> SavedFiles { get; } = [];
+    public List<string> NeedsReviewFiles { get; } = [];
     public Dictionary<string, string> AudioStreamHashes { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>取得できなかった項目の一覧(スレッドセーフなスナップショット)。</summary>

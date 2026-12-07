@@ -39,7 +39,8 @@ internal static class Program
             AppConfig config = ConfigLoader.Load(configPath, appDir);
             LoggingSetup.Configure(config.LogDir);
             bool isTray = string.IsNullOrWhiteSpace(options.Url)
-                && options.LinkListPath is null;
+                && options.LinkListPath is null
+                && options.QuarantinePath is null;
             AppLogger.Info(
                 $"YTB downloader v{VersionInfo.AppVersion} started." +
                 (isTray ? " tray" : ""));
@@ -68,6 +69,45 @@ internal static class Program
                 int exitCode = app.Run();
                 issueRecorder.Dispose();
                 return exitCode;
+            }
+
+            if (options.QuarantinePath is not null)
+            {
+                string dlId = Guid.NewGuid().ToString("N");
+                using var logScope = AppLogger.BeginDownload(dlId);
+                try
+                {
+                    QuarantinePlacement placement = QuarantineService.PlaceManual(
+                        options.QuarantinePath,
+                        config.DownloadDir,
+                        dlId);
+                    AppLogger.Event(
+                        "quarantine.placed",
+                        "ファイルを手動で隔離しました。",
+                        new
+                        {
+                            file = Path.GetFileName(placement.FilePath),
+                            current_file = placement.Manifest.CurrentFile,
+                            manifest_file = Path.GetFileName(placement.ManifestPath),
+                            status = placement.Manifest.Status,
+                            reasons = placement.Manifest.Reasons,
+                            video_id = placement.Manifest.VideoId,
+                            source_url = placement.Manifest.SourceUrl,
+                            original_title = placement.Manifest.OriginalTitle,
+                        });
+                    AppLogger.Info($"隔離しました: {placement.FilePath}");
+                    return 0;
+                }
+                catch (Exception ex) when (ex is FileNotFoundException or InvalidOperationException)
+                {
+                    AppLogger.Error(ex.Message);
+                    return 2;
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Exception("手動隔離に失敗しました。", ex);
+                    return 1;
+                }
             }
 
             var downloadBackend = new YtDlpBackend();

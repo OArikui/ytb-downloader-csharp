@@ -133,9 +133,11 @@ public sealed class YtDlpBackend : IDownloadBackend
             string? track = GetStringOrNull(root, "track");
             string? artist = GetStringOrNull(root, "artist")
                 ?? GetStringOrNull(root, "artists");
-            string? resolved = request.Mode == "audio"
-                ? NamingService.BuildAudioName(title, uploader, track, artist).Filename
+            NamingDecision? naming = request.Mode == "audio"
+                ? NamingService.BuildAudioName(
+                    title, uploader, track, artist, id, request.Url)
                 : null;
+            string? resolved = naming?.Filename;
             AppLogger.Event(
                 "metadata.probe.completed",
                 "キュー表示用のメタデータを取得しました。",
@@ -144,14 +146,22 @@ public sealed class YtDlpBackend : IDownloadBackend
                     kind = "single", original_title = title, uploader, video_id = id,
                     has_track = !string.IsNullOrWhiteSpace(track), track,
                     has_artist = !string.IsNullOrWhiteSpace(artist), artist,
-                    resolved_title = resolved
+                    resolved_title = resolved,
+                    naming_status = naming?.Status,
+                    naming_reasons = naming?.Reasons
                 });
             if (resolved is not null)
             {
                 AppLogger.Event(
                     "naming.resolved",
                     "音声ファイルの命名候補を決定しました。",
-                    new { file_name = resolved, source = "metadata_probe" });
+                    new
+                    {
+                        file_name = resolved,
+                        source = "metadata_probe",
+                        status = naming!.Status,
+                        reasons = naming.Reasons,
+                    });
             }
             return new DownloadInfo(
                 "single",
@@ -208,6 +218,8 @@ public sealed class YtDlpBackend : IDownloadBackend
                     video_id = request.VideoId ?? VideoIdFromUrl(request.Url),
                     title = request.ResolvedTitle ?? request.Title,
                     failure_count = request.FailureCount,
+                    needs_review_count = request.NeedsReviewFiles.Count,
+                    needs_review_files = request.NeedsReviewFiles.ToArray(),
                     failures = request.Failures.Select(f => new { url = f.Url, reason = f.Reason, title = f.Title }).ToArray(),
                     files = request.SavedFiles.Select(path => new
                     {
@@ -342,15 +354,28 @@ public sealed class YtDlpBackend : IDownloadBackend
             }
         }
 
-        // audio モードでは Python 版と同じ曲名をダウンロード前に確定させる。
-        string? resolvedAudioTitle = null;
-        if (request.Mode == "audio" && selectedEntry is not null)
+        // audio モードでは entry ごとに命名判定を1回だけ作り、
+        // 表示・配置・後処理・manifest で同じ結果を使う。
+        var namingDecisions = new Dictionary<MediaEntry, NamingDecision>(ReferenceEqualityComparer.Instance);
+        if (request.Mode == "audio")
         {
-            resolvedAudioTitle = NamingService.BuildAudioName(
-                selectedEntry.Title,
-                selectedEntry.Uploader,
-                selectedEntry.Track,
-                selectedEntry.Artist).Filename;
+            foreach (MediaEntry entry in extraction.Entries)
+            {
+                namingDecisions[entry] = NamingService.BuildAudioName(
+                    entry.Title,
+                    entry.Uploader,
+                    entry.Track,
+                    entry.Artist,
+                    entry.Id,
+                    entry.Url ?? (entry.Id.Length > 0 ? WatchUrl(entry.Id) : request.Url));
+            }
+        }
+
+        string? resolvedAudioTitle = null;
+        if (request.Mode == "audio" && selectedEntry is not null
+            && namingDecisions.TryGetValue(selectedEntry, out NamingDecision? selectedNaming))
+        {
+            resolvedAudioTitle = selectedNaming.Filename;
         }
         if (request.Mode == "audio")
         {
@@ -360,7 +385,13 @@ public sealed class YtDlpBackend : IDownloadBackend
                 AppLogger.Event(
                     "naming.resolved",
                     "音声ファイル名をメタデータから決定しました。",
-                    new { file_name = resolvedAudioTitle, video_id = selectedEntry?.Id });
+                    new
+                    {
+                        file_name = resolvedAudioTitle,
+                        video_id = selectedEntry?.Id,
+                        status = NamingService.StatusOk,
+                        reasons = Array.Empty<string>(),
+                    });
             }
         }
 
@@ -373,11 +404,17 @@ public sealed class YtDlpBackend : IDownloadBackend
             selectedEntry?.Artist,
             resolvedAudioTitle));
 
+        string playlistDirectoryName = NamingService.SanitizeFilename(
+            string.IsNullOrWhiteSpace(extraction.Title) ? "playlist" : extraction.Title);
+        if (string.Equals(
+                playlistDirectoryName,
+                QuarantineService.DirectoryName,
+                StringComparison.OrdinalIgnoreCase))
+        {
+            playlistDirectoryName += " (playlist)";
+        }
         string outputDir = extraction.IsPlaylist
-            ? Path.Combine(
-                config.DownloadDir,
-                NamingService.SanitizeFilename(
-                    string.IsNullOrWhiteSpace(extraction.Title) ? "playlist" : extraction.Title))
+            ? Path.Combine(config.DownloadDir, playlistDirectoryName)
             : config.DownloadDir;
         Directory.CreateDirectory(outputDir);
 
@@ -399,7 +436,6 @@ public sealed class YtDlpBackend : IDownloadBackend
                 request.Mode,
                 outputDir,
                 playlistItem,
-                resolvedAudioTitle,
                 extraArgs,
                 thumbnailWorkDir);
             arguments.Add(downloadUrl);
@@ -555,7 +591,12 @@ public sealed class YtDlpBackend : IDownloadBackend
                     new { stage = "yt_dlp", file_count = result.Files.Count });
         }
 
-        var downloaded = new List<(string File, MediaEntry Entry, string? Thumbnail)>();
+        var downloaded = new List<(
+            string File,
+            MediaEntry Entry,
+            string? Thumbnail,
+            NamingDecision? Naming,
+            QuarantinePlacement? Placement)>();
         Dictionary<string, MediaEntry> entriesById = extraction.Entries
             .Where(entry => !string.IsNullOrEmpty(entry.Id))
             .GroupBy(entry => entry.Id, StringComparer.Ordinal)
@@ -584,20 +625,64 @@ public sealed class YtDlpBackend : IDownloadBackend
                 continue;
             }
 
-            // audio モードではテンプレートに ID を含めないため、
-            // --print 出力の ID を優先してエントリを対応付ける。
             string id = result.Files[i].Id;
             if (string.IsNullOrEmpty(id))
                 id = VideoIdFromFileName(file);
             MediaEntry? entry = null;
-            if (id.Length > 0)
-                entriesById.TryGetValue(id, out entry);
-            entry ??= selectedEntry
-                ?? extraction.Entries.ElementAtOrDefault(i)
-                ?? new MediaEntry(extraction.Id, extraction.Title, extraction.Uploader, null, null);
+            bool entryMatched = id.Length > 0
+                && entriesById.TryGetValue(id, out entry);
+            if (!entryMatched && id.Length == 0
+                && !extraction.IsPlaylist && selectedEntry is not null)
+            {
+                entry = selectedEntry;
+                entryMatched = true;
+            }
+            entry ??= new MediaEntry(
+                id.Length > 0 ? id : extraction.Id,
+                // An unmatched file must not inherit playlist/single-entry
+                // title or uploader as if they were its original metadata.
+                "",
+                "",
+                null,
+                null,
+                id.Length > 0 ? WatchUrl(id) : request.Url);
+
+            NamingDecision? naming = null;
+            if (request.Mode == "audio")
+            {
+                if (entryMatched && namingDecisions.TryGetValue(entry, out NamingDecision? decision))
+                {
+                    naming = decision;
+                }
+                else
+                {
+                    naming = NamingService.BuildAudioName(
+                        entry.Title,
+                        entry.Uploader,
+                        entry.Track,
+                        entry.Artist,
+                        entry.Id,
+                        entry.Url ?? request.Url);
+                    if (!entryMatched)
+                    {
+                        naming = naming with
+                        {
+                            Filename = null,
+                            Status = NamingService.StatusNeedsReview,
+                            Reasons = naming.Reasons
+                                .Append("metadata_entry_unmatched")
+                                .Distinct(StringComparer.Ordinal)
+                                .ToArray(),
+                        };
+                    }
+                }
+            }
 
             string? thumbnailFile = FindThumbnailForMedia(
                 file, ownedThumbnailFiles, result.Files.Count == 1);
+            string originalFile = file;
+            List<string> sidecarFiles = FindSidecarFiles(file);
+            QuarantinePlacement? placement = null;
 
             AppLogger.Event(
                 "naming.started",
@@ -606,82 +691,200 @@ public sealed class YtDlpBackend : IDownloadBackend
             try
             {
                 string extension = Path.GetExtension(file);
-                string desired = request.Mode == "video"
-                    ? NamingService.BuildVideoName(entry.Title, entry.Id.Length > 0 ? entry.Id : id)
-                    : NamingService.BuildAudioName(
-                        entry.Title,
-                        entry.Uploader,
-                        entry.Track,
-                        entry.Artist).Filename;
-
-                string target = Path.Combine(
-                    Path.GetDirectoryName(file) ?? outputDir,
-                    desired + extension);
+                if (request.Mode == "video")
+                {
+                    string desired = NamingService.BuildVideoName(
+                        entry.Title, entry.Id.Length > 0 ? entry.Id : id);
+                    string target = Path.Combine(
+                        Path.GetDirectoryName(file) ?? outputDir,
+                        desired + extension);
+                    AppLogger.Event(
+                        "naming.resolved",
+                        "ダウンロードファイルの保存名を決定しました。",
+                        new
+                        {
+                            video_id = entry.Id.Length > 0 ? entry.Id : id,
+                            file_name = Path.GetFileName(target),
+                            method = "title_and_video_id",
+                            status = "resolved",
+                            reason_code = "video_title_id",
+                        });
+                    file = MoveDownloadedFile(file, target);
+                }
+                else if (naming!.IsOk)
+                {
+                    string target = Path.Combine(outputDir, naming.Filename! + extension);
+                    AppLogger.Event(
+                        "naming.resolved",
+                        "ダウンロードファイルの保存名を決定しました。",
+                        new
+                        {
+                            video_id = naming.VideoId,
+                            source_url = naming.SourceUrl,
+                            original_title = naming.OriginalTitle,
+                            uploader = naming.Uploader,
+                            track = naming.Track,
+                            artist = naming.Artist,
+                            file_name = Path.GetFileName(target),
+                            method = "metadata_track_artist",
+                            status = naming.Status,
+                            reasons = naming.Reasons,
+                            reason_code = "metadata_available",
+                        });
+                    file = MoveDownloadedFile(file, target);
+                }
+                else
+                {
+                    string quarantineName = NamingService.BuildVideoName(
+                        naming.OriginalTitle,
+                        naming.VideoId ?? (id.Length > 0 ? id : "unknown")) + extension;
+                    var manifest = new QuarantineManifest
+                    {
+                        DlId = request.DlId,
+                        VideoId = naming.VideoId,
+                        SourceUrl = naming.SourceUrl,
+                        OriginalTitle = naming.OriginalTitle,
+                        Uploader = naming.Uploader,
+                        Track = naming.Track,
+                        Artist = naming.Artist,
+                        Status = naming.Status,
+                        Reasons = naming.Reasons.ToList(),
+                        PlaylistTitle = extraction.IsPlaylist ? extraction.Title : null,
+                        PlaylistId = extraction.IsPlaylist ? extraction.Id : null,
+                        GenreStatus = "not_applicable",
+                    };
+                    placement = QuarantineService.Place(
+                        file,
+                        config.DownloadDir,
+                        quarantineName,
+                        manifest);
+                    file = placement.FilePath;
+                    IssueRecorder?.AddNoName(request.Url, Path.GetFileName(file));
+                    AppLogger.Event(
+                        "naming.resolved",
+                        "メタデータ不足のため音声ファイルを隔離しました。",
+                        new
+                        {
+                            video_id = naming.VideoId,
+                            source_url = naming.SourceUrl,
+                            original_title = naming.OriginalTitle,
+                            uploader = naming.Uploader,
+                            track = naming.Track,
+                            artist = naming.Artist,
+                            file_name = Path.GetFileName(file),
+                            method = "metadata_incomplete_quarantine",
+                            status = naming.Status,
+                            reasons = naming.Reasons,
+                            reason_code = naming.Reasons.FirstOrDefault(),
+                        },
+                        level: "WARN");
+                    AppLogger.Event(
+                        "quarantine.placed",
+                        "音声ファイルを隔離先へ保存しました。",
+                        new
+                        {
+                            dl_id = request.DlId,
+                            item_id = manifest.ItemId,
+                            video_id = manifest.VideoId,
+                            source_url = manifest.SourceUrl,
+                            original_title = manifest.OriginalTitle,
+                            uploader = manifest.Uploader,
+                            track = manifest.Track,
+                            artist = manifest.Artist,
+                            status = manifest.Status,
+                            reasons = manifest.Reasons,
+                            current_file = manifest.CurrentFile,
+                            manifest_file = Path.GetFileName(placement.ManifestPath),
+                            playlist_title = manifest.PlaylistTitle,
+                            playlist_id = manifest.PlaylistId,
+                            genre = manifest.Genre,
+                            genre_status = manifest.GenreStatus,
+                        },
+                        level: "WARN");
+                }
+            }
+            catch (QuarantineManifestException ex)
+            {
+                placement = ex.Placement;
+                file = placement.FilePath;
+                IssueRecorder?.AddNoName(request.Url, Path.GetFileName(file));
                 AppLogger.Event(
-                    "naming.resolved",
-                    "ダウンロードファイルの保存名を決定しました。",
+                    "quarantine.manifest_failed",
+                    "隔離ファイルは移動しましたが manifest を書き込めませんでした。",
                     new
                     {
-                        video_id = entry.Id.Length > 0 ? entry.Id : id,
-                        file_name = Path.GetFileName(target),
-                        method = request.Mode == "video" ? "title_and_video_id"
-                            : (!string.IsNullOrWhiteSpace(entry.Track) && !string.IsNullOrWhiteSpace(entry.Artist)
-                                ? "metadata_track_artist" : "title_parser_fallback"),
-                        status = "resolved",
-                        reason_code = request.Mode == "video" ? "video_title_id"
-                            : (!string.IsNullOrWhiteSpace(entry.Track) && !string.IsNullOrWhiteSpace(entry.Artist)
-                                ? "metadata_available" : "metadata_incomplete")
-                    });
-                if (!string.Equals(
-                        Path.GetFullPath(file),
-                        Path.GetFullPath(target),
-                        StringComparison.OrdinalIgnoreCase))
-                {
-                    target = EnsureUniquePath(target);
-                    File.Move(file, target);
-                    AppLogger.Info(
-                        $"ファイル名を変更しました: {Path.GetFileName(file)} -> " +
-                        $"{Path.GetFileName(target)}");
-                    AppLogger.Event(
-                        "naming.renamed",
-                        "ダウンロードファイルの名前を変更しました。",
-                        new { old_name = Path.GetFileName(file), new_name = Path.GetFileName(target) });
-                    file = target;
-                }
+                        item_id = placement.Manifest.ItemId,
+                        video_id = placement.Manifest.VideoId,
+                        source_url = placement.Manifest.SourceUrl,
+                        original_title = placement.Manifest.OriginalTitle,
+                        uploader = placement.Manifest.Uploader,
+                        track = placement.Manifest.Track,
+                        artist = placement.Manifest.Artist,
+                        status = placement.Manifest.Status,
+                        reasons = placement.Manifest.Reasons,
+                        current_file = placement.Manifest.CurrentFile,
+                        manifest_file = Path.GetFileName(placement.ManifestPath),
+                        exception_type = ex.GetType().FullName,
+                        error = ex.Message,
+                        reason_code = "quarantine_manifest_failed",
+                    },
+                    level: "ERROR");
+                request.AddFailure(
+                    naming?.SourceUrl ?? entry.Url ?? request.Url,
+                    entry.Title,
+                    $"隔離 manifest の書き込みに失敗しました: {ex.Message}");
             }
             catch (Exception ex)
             {
                 AppLogger.Event(
                     "naming.failed",
-                    "ダウンロードファイルの命名または名前変更に失敗しました。",
+                    "ダウンロードファイルの命名、配置、または隔離に失敗しました。",
                     new
                     {
                         original_name = Path.GetFileName(file),
+                        video_id = entry.Id.Length > 0 ? entry.Id : id,
+                        source_url = naming?.SourceUrl ?? entry.Url ?? request.Url,
+                        original_title = naming?.OriginalTitle ?? entry.Title,
+                        uploader = naming?.Uploader ?? entry.Uploader,
+                        track = naming?.Track ?? entry.Track,
+                        artist = naming?.Artist ?? entry.Artist,
+                        status = naming?.Status ?? "failed",
+                        reasons = naming?.Reasons,
                         exception_type = ex.GetType().FullName,
                         error = ex.Message,
-                        status = "failed",
-                        reason_code = "filename_resolution_failed"
+                        reason_code = naming is { IsOk: false }
+                            ? "quarantine_placement_failed_unquarantined"
+                            : "filename_resolution_failed",
                     },
                     level: "ERROR");
-                if (thumbnailWorkDir is not null)
-                    CleanupEmbedThumbnails(ownedThumbnailFiles, thumbnailWorkDir);
-                throw;
+                request.AddFailure(
+                    naming?.SourceUrl ?? entry.Url ?? request.Url,
+                    entry.Title,
+                    naming is { IsOk: false }
+                        ? $"隔離に失敗し、通常保存先に未隔離ファイルが残っています: {file}: {ex.Message}"
+                        : $"ファイル配置に失敗しました: {ex.Message}");
+                continue;
             }
 
-            downloaded.Add((file, entry, thumbnailFile));
+            thumbnailFile = MoveSidecarFiles(
+                request, sidecarFiles, originalFile, file, thumbnailFile);
+            downloaded.Add((file, entry, thumbnailFile, naming, placement));
             request.SavedFiles.Add(file);
+            if (placement is not null)
+                request.NeedsReviewFiles.Add(file);
         }
 
         if (request.Mode == "audio")
         {
             try
             {
-                foreach ((string file, MediaEntry entry, string? thumbnailFile) in downloaded)
+                foreach ((string file, MediaEntry entry, string? thumbnailFile, NamingDecision? naming, QuarantinePlacement? placement) in downloaded)
                 {
                     try
                     {
                         await PostProcessAudioAsync(
-                            request, file, entry, thumbnailFile, config, ct).ConfigureAwait(false);
+                            request, file, entry, thumbnailFile, naming!, placement, config, ct)
+                            .ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
@@ -695,6 +898,10 @@ public sealed class YtDlpBackend : IDownloadBackend
                             new { file = Path.GetFileName(file), exception_type = ex.GetType().FullName, error = ex.Message },
                             level: "WARN");
                         AppLogger.Warn($"音声の後処理に失敗しました: {file}: {ex.Message}");
+                        request.AddFailure(
+                            naming?.SourceUrl ?? entry.Url ?? request.Url,
+                            entry.Title,
+                            $"音声の後処理に失敗しました: {ex.Message}");
                         if (config.EmbedAlbumArt && config.AudioFormat == "mp3")
                         {
                             try
@@ -741,18 +948,13 @@ public sealed class YtDlpBackend : IDownloadBackend
         string mode,
         string outputDir,
         string? playlistItem,
-        string? audioTitle,
         IReadOnlyList<string> extraArgs,
         string? thumbnailWorkDir)
     {
-        // Python 版は audio モードで "曲名 - アーティスト.拡張子" を
-        // テンプレートに直接渡す。C# 版も ID なしテンプレートに合わせ、
-        // 必要な場合のみ後でリネームする。
-        string extensionTemplate = mode == "audio"
-            ? (string.IsNullOrWhiteSpace(audioTitle)
-                ? "%(title)s.%(ext)s"
-                : NamingService.SanitizeFilename(audioTitle) + ".%(ext)s")
-            : "%(title)s [%(id)s].%(ext)s";
+        // 配置先と最終名はダウンロード後に命名判定で決める。
+        // テンプレートには同定用の原タイトルと ID だけを使い、
+        // 推測命名や既存ファイルとの衝突処理を yt-dlp 側へ委ねない。
+        string extensionTemplate = "%(title)s [%(id)s].%(ext)s";
 
         var arguments = new List<string>
         {
@@ -1165,21 +1367,13 @@ public sealed class YtDlpBackend : IDownloadBackend
         string file,
         MediaEntry entry,
         string? thumbnailFile,
+        NamingDecision naming,
+        QuarantinePlacement? placement,
         AppConfig config,
         CancellationToken ct)
     {
-        AudioName naming = NamingService.BuildAudioName(
-            entry.Title,
-            entry.Uploader,
-            entry.Track,
-            entry.Artist);
-
-        bool missingName = string.IsNullOrWhiteSpace(naming.Track)
-            || string.IsNullOrWhiteSpace(naming.Artist);
+        bool missingName = !naming.IsOk;
         string fileName = Path.GetFileName(file);
-
-        if (missingName)
-            IssueRecorder?.AddNoName(request.Url, fileName);
 
         string? genre = null;
         if (config.GenreLookup && !missingName)
@@ -1194,7 +1388,7 @@ public sealed class YtDlpBackend : IDownloadBackend
                     query = $"recording:\"{naming.Track}\" AND artistname:\"{naming.Artist}\""
                 });
             var genreLookup = await _genreLookup
-                .LookupGenreAsync(naming.Track, naming.Artist, ct)
+                .LookupGenreAsync(naming.Track!, naming.Artist!, ct)
                 .ConfigureAwait(false);
             genre = genreLookup.Genre;
             // "Music" はジャンルとして意味を成さないため、取得できなかったものとして扱う。
@@ -1242,15 +1436,21 @@ public sealed class YtDlpBackend : IDownloadBackend
         var metadata = new Dictionary<string, string>(StringComparer.Ordinal);
         if (config.EmbedMetadata)
         {
-            // Match the Python implementation: the audio title becomes the
-            // final filename, and track/artist are the cleaned values.
-            metadata["title"] = naming.Filename;
-            if (naming.Track.Length > 0)
-                metadata["track"] = naming.Track;
-            if (naming.Artist.Length > 0)
-                metadata["artist"] = naming.Artist;
-            if (naming.Cover && naming.AlbumArtist.Length > 0)
-                metadata["album_artist"] = naming.AlbumArtist;
+            if (naming.IsOk)
+            {
+                metadata["title"] = naming.Filename!;
+                metadata["track"] = naming.Track!;
+                metadata["artist"] = naming.Artist!;
+                metadata["album_artist"] = "";
+            }
+            else
+            {
+                // yt-dlp が埋めた推測値を持ち越さず、取得できた値だけを残す。
+                metadata["title"] = Path.GetFileNameWithoutExtension(file);
+                metadata["track"] = naming.Track ?? "";
+                metadata["artist"] = naming.Artist ?? "";
+                metadata["album_artist"] = "";
+            }
             if (!string.IsNullOrEmpty(genre))
                 metadata["genre"] = genre;
         }
@@ -1292,6 +1492,50 @@ public sealed class YtDlpBackend : IDownloadBackend
                     "tagging.failed",
                     "音声タグの埋め込み中にエラーが発生しました。",
                     new { stage = "ffmpeg_postprocess", file = fileName, exception_type = ex.GetType().FullName, error = ex.Message },
+                    level: "ERROR");
+            }
+        }
+
+        if (placement is not null && !string.IsNullOrEmpty(hash))
+        {
+            placement.Manifest.AudioStreamSha256 = hash;
+            try
+            {
+                QuarantineService.WriteManifestAtomic(
+                    placement.ManifestPath,
+                    placement.Manifest);
+                AppLogger.Event(
+                    "quarantine.manifest_updated",
+                    "隔離 manifest に音声ストリームハッシュを記録しました。",
+                    new
+                    {
+                        item_id = placement.Manifest.ItemId,
+                        current_file = placement.Manifest.CurrentFile,
+                        manifest_file = Path.GetFileName(placement.ManifestPath),
+                        audio_stream_sha256 = hash,
+                    });
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Event(
+                    "quarantine.manifest_failed",
+                    "隔離 manifest の更新に失敗しました。",
+                    new
+                    {
+                        item_id = placement.Manifest.ItemId,
+                        video_id = placement.Manifest.VideoId,
+                        source_url = placement.Manifest.SourceUrl,
+                        original_title = placement.Manifest.OriginalTitle,
+                        uploader = placement.Manifest.Uploader,
+                        track = placement.Manifest.Track,
+                        artist = placement.Manifest.Artist,
+                        status = placement.Manifest.Status,
+                        reasons = placement.Manifest.Reasons,
+                        current_file = placement.Manifest.CurrentFile,
+                        audio_stream_sha256 = hash,
+                        exception_type = ex.GetType().FullName,
+                        error = ex.Message,
+                    },
                     level: "ERROR");
             }
         }
@@ -1831,20 +2075,103 @@ public sealed class YtDlpBackend : IDownloadBackend
         return match.Success ? match.Groups[1].Value : "";
     }
 
-    private static string EnsureUniquePath(string path)
+    private static string MoveDownloadedFile(string file, string target)
     {
-        if (!File.Exists(path))
-            return path;
-
-        string directory = Path.GetDirectoryName(path) ?? ".";
-        string name = Path.GetFileNameWithoutExtension(path);
-        string extension = Path.GetExtension(path);
-        for (int i = 1; ; i++)
+        if (string.Equals(
+                Path.GetFullPath(file),
+                Path.GetFullPath(target),
+                StringComparison.OrdinalIgnoreCase))
         {
-            string candidate = Path.Combine(directory, $"{name} ({i}){extension}");
-            if (!File.Exists(candidate))
-                return candidate;
+            return file;
         }
+
+        string moved = QuarantineService.MoveToUniquePath(file, target);
+        AppLogger.Info(
+            $"ファイル名を変更しました: {Path.GetFileName(file)} -> " +
+            $"{Path.GetFileName(moved)}");
+        AppLogger.Event(
+            "naming.renamed",
+            "ダウンロードファイルの名前を変更しました。",
+            new { old_name = Path.GetFileName(file), new_name = Path.GetFileName(moved) });
+        return moved;
+    }
+
+
+
+    private static List<string> FindSidecarFiles(string mediaFile)
+    {
+        string directory = Path.GetDirectoryName(Path.GetFullPath(mediaFile)) ?? ".";
+        string stem = Path.GetFileNameWithoutExtension(mediaFile);
+        var extensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            ".jpg", ".jpeg", ".png", ".webp",
+            ".srt", ".vtt", ".ass", ".ssa", ".lrc", ".json",
+        };
+        try
+        {
+            return Directory.EnumerateFiles(directory)
+                .Where(path =>
+                {
+                    string name = Path.GetFileName(path);
+                    return name.StartsWith(stem + ".", StringComparison.OrdinalIgnoreCase)
+                        && extensions.Contains(Path.GetExtension(path))
+                        && !string.Equals(path, mediaFile, StringComparison.OrdinalIgnoreCase);
+                })
+                .ToList();
+        }
+        catch
+        {
+            return [];
+        }
+    }
+
+    private static string? MoveSidecarFiles(
+        DownloadRequest request,
+        IReadOnlyList<string> sidecarFiles,
+        string originalFile,
+        string finalFile,
+        string? thumbnailFile)
+    {
+        string originalStem = Path.GetFileNameWithoutExtension(originalFile);
+        string finalDirectory = Path.GetDirectoryName(Path.GetFullPath(finalFile)) ?? ".";
+        string finalStem = Path.GetFileNameWithoutExtension(finalFile);
+        foreach (string sidecar in sidecarFiles)
+        {
+            if (!File.Exists(sidecar))
+                continue;
+            string name = Path.GetFileName(sidecar);
+            string suffix = name[originalStem.Length..];
+            string target = Path.Combine(finalDirectory, finalStem + suffix);
+            try
+            {
+                string moved = QuarantineService.MoveToUniquePath(sidecar, target);
+                if (thumbnailFile is not null
+                    && string.Equals(
+                        Path.GetFullPath(thumbnailFile),
+                        Path.GetFullPath(sidecar),
+                        StringComparison.OrdinalIgnoreCase))
+                {
+                    thumbnailFile = moved;
+                }
+                AppLogger.Event(
+                    "sidecar.moved",
+                    "サイドカーファイルを本体に追随させました。",
+                    new { old_name = name, new_name = Path.GetFileName(moved) });
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Event(
+                    "sidecar.move_failed",
+                    "サイドカーファイルの移動に失敗しました。",
+                    new { file = name, error = ex.Message },
+                    level: "WARN");
+                request.AddFailure(
+                    request.Url,
+                    Path.GetFileName(finalFile),
+                    $"サイドカーファイルの移動に失敗しました: {name}: {ex.Message}");
+            }
+        }
+        return thumbnailFile;
     }
 
     private static bool ArchiveContains(AppConfig config, string? videoId)
