@@ -11,5 +11,6 @@
     <Compile Include="..\..\src\YtbDownloader\Core\NamingService.cs" Link="NamingService.cs" />
     <Compile Include="..\..\src\YtbDownloader\Core\QuarantineService.cs" Link="QuarantineService.cs" />
     <Compile Include="..\..\src\YtbDownloader\Cli\CliOptions.cs" Link="CliOptions.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Core\MusicBrainzGenreLookup.cs" Link="MusicBrainzGenreLookup.cs" />
   </ItemGroup>
 </Project>

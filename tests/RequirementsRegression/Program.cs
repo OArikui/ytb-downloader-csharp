@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Text.Json;
 using YtbDownloader.Cli;
 using YtbDownloader.Core;
@@ -156,6 +157,15 @@ Check("cli quarantine option as value",
     CliOptions.Parse(["--quarantine", "--config", "config.toml"]).Error is not null);
 Check("cli quarantine duplicate",
     CliOptions.Parse(["--quarantine", "a.mp3", "--quarantine", "b.mp3"]).Error is not null);
+
+var sortedGenres = typeof(MusicBrainzGenreLookup).GetMethod(
+    "SortedGenres", BindingFlags.NonPublic | BindingFlags.Static)
+    ?? throw new InvalidOperationException("SortedGenres not found");
+using JsonDocument genreDoc = JsonDocument.Parse(
+    """{"genres":[{"name":" Music ","count":100},{"name":" ","count":90},{"name":"J-Pop","count":10}]}""");
+var genres = (List<string>)sortedGenres.Invoke(
+    null, new object[] { genreDoc.RootElement, "genres" })!;
+Check("Music genre excluded", genres.SequenceEqual(["J-Pop"]), string.Join(",", genres));
 
 Console.WriteLine(fail == 0 ? "ALL PASS" : $"{fail} FAILED");
 return fail == 0 ? 0 : 1;

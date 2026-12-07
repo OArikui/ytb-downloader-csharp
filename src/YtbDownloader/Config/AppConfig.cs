@@ -21,6 +21,7 @@ public sealed record AppConfig
     public int? AudioBitDepth { get; init; }
     public int? AudioSampleRate { get; init; }
     public bool GenreLookup { get; init; } = true;
+    public bool QuarantineGenreNotFound { get; init; }
     public bool RecordAudioHash { get; init; } = true;
 
     public static AppConfig CreateDefault(string appDir) => new()

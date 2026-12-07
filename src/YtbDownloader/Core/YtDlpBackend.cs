@@ -39,6 +39,9 @@ public sealed class YtDlpBackend : IDownloadBackend
             "newline", "progress", "no-progress", "continue",
             "dump-single-json", "skip-download", "flat-playlist",
             "ffmpeg-location", "source-address", "paths",
+            "embed-metadata", "add-metadata", "parse-metadata",
+            "replace-in-metadata", "postprocessor-args", "ppa",
+            "use-postprocessor",
         },
         StringComparer.OrdinalIgnoreCase);
 
@@ -882,9 +885,33 @@ public sealed class YtDlpBackend : IDownloadBackend
                 {
                     try
                     {
-                        await PostProcessAudioAsync(
-                            request, file, entry, thumbnailFile, naming!, placement, config, ct)
-                            .ConfigureAwait(false);
+                        string finalFile = await PostProcessAudioAsync(
+                            request,
+                            file,
+                            entry,
+                            thumbnailFile,
+                            naming!,
+                            placement,
+                            extraction.IsPlaylist ? extraction.Title : null,
+                            extraction.IsPlaylist ? extraction.Id : null,
+                            config,
+                            ct).ConfigureAwait(false);
+                        if (!string.Equals(file, finalFile, StringComparison.OrdinalIgnoreCase))
+                        {
+                            int savedIndex = request.SavedFiles.FindIndex(
+                                path => string.Equals(path, file, StringComparison.OrdinalIgnoreCase));
+                            if (savedIndex >= 0)
+                                request.SavedFiles[savedIndex] = finalFile;
+                            else
+                                request.SavedFiles.Add(finalFile);
+                            if (request.AudioStreamHashes.Remove(file, out string? movedHash))
+                                request.AudioStreamHashes[finalFile] = movedHash;
+                            if (!request.NeedsReviewFiles.Contains(
+                                    finalFile, StringComparer.OrdinalIgnoreCase))
+                            {
+                                request.NeedsReviewFiles.Add(finalFile);
+                            }
+                        }
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested)
                     {
@@ -1362,48 +1389,128 @@ public sealed class YtDlpBackend : IDownloadBackend
     private static string WatchUrl(string id) =>
         $"https://www.youtube.com/watch?v={Uri.EscapeDataString(id)}";
 
-    private async Task PostProcessAudioAsync(
+    private async Task<string> PostProcessAudioAsync(
         DownloadRequest request,
         string file,
         MediaEntry entry,
         string? thumbnailFile,
         NamingDecision naming,
         QuarantinePlacement? placement,
+        string? playlistTitle,
+        string? playlistId,
         AppConfig config,
         CancellationToken ct)
     {
-        bool missingName = !naming.IsOk;
         string fileName = Path.GetFileName(file);
-
         string? genre = null;
-        if (config.GenreLookup && !missingName)
+        string genreStatus;
+        string? genreReason = null;
+
+        if (!naming.IsOk)
         {
+            genreStatus = "not_applicable";
+            AppLogger.Event(
+                "genre.lookup.skipped",
+                "命名が確定していないためジャンル照合をスキップしました。",
+                new
+                {
+                    enabled = config.GenreLookup,
+                    video_id = naming.VideoId,
+                    source_url = naming.SourceUrl,
+                    original_title = naming.OriginalTitle,
+                    uploader = naming.Uploader,
+                    track = naming.Track,
+                    artist = naming.Artist,
+                    genre_status = genreStatus,
+                    reason_code = naming.Reasons.FirstOrDefault(),
+                });
+        }
+        else if (!config.EmbedMetadata)
+        {
+            genreStatus = "disabled";
+            AppLogger.Event(
+                "genre.lookup.skipped",
+                "メタデータ埋め込みが無効なためジャンル照合をスキップしました。",
+                new
+                {
+                    enabled = config.GenreLookup,
+                    embed_metadata = false,
+                    video_id = naming.VideoId,
+                    source_url = naming.SourceUrl,
+                    original_title = naming.OriginalTitle,
+                    uploader = naming.Uploader,
+                    track = naming.Track,
+                    artist = naming.Artist,
+                    genre_status = genreStatus,
+                    reason_code = "embed_metadata_disabled",
+                });
+        }
+        else if (!config.GenreLookup)
+        {
+            genreStatus = "disabled";
+            AppLogger.Event(
+                "genre.lookup.skipped",
+                "ジャンル照合が無効なためスキップしました。",
+                new
+                {
+                    enabled = false,
+                    video_id = naming.VideoId,
+                    source_url = naming.SourceUrl,
+                    original_title = naming.OriginalTitle,
+                    uploader = naming.Uploader,
+                    track = naming.Track,
+                    artist = naming.Artist,
+                    genre_status = genreStatus,
+                });
+        }
+        else
+        {
+            string query = $"recording:\"{naming.Track}\" AND artistname:\"{naming.Artist}\"";
             AppLogger.Event(
                 "genre.lookup.started",
                 "MusicBrainzのジャンル照合を開始します。",
                 new
                 {
+                    video_id = naming.VideoId,
+                    source_url = naming.SourceUrl,
+                    original_title = naming.OriginalTitle,
+                    uploader = naming.Uploader,
                     track = naming.Track,
                     artist = naming.Artist,
-                    query = $"recording:\"{naming.Track}\" AND artistname:\"{naming.Artist}\""
+                    query,
                 });
             var genreLookup = await _genreLookup
                 .LookupGenreAsync(naming.Track!, naming.Artist!, ct)
                 .ConfigureAwait(false);
-            genre = genreLookup.Genre;
+            genre = genreLookup.Genre?.Trim();
             // "Music" はジャンルとして意味を成さないため、取得できなかったものとして扱う。
-            if (string.Equals(genre, "Music", StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrEmpty(genre)
+                || string.Equals(genre, "Music", StringComparison.OrdinalIgnoreCase))
+            {
                 genre = null;
+            }
+
             if (genreLookup.Failed)
             {
+                genreStatus = "lookup_failed";
+                genreReason = "genre_lookup_failed";
                 AppLogger.Event(
                     "genre.lookup.failed",
                     "MusicBrainzのジャンル照合に失敗しました。",
                     new
                     {
+                        video_id = naming.VideoId,
+                        source_url = naming.SourceUrl,
+                        original_title = naming.OriginalTitle,
+                        uploader = naming.Uploader,
                         track = naming.Track,
                         artist = naming.Artist,
-                        query = $"recording:\"{naming.Track}\" AND artistname:\"{naming.Artist}\"",
+                        query,
+                        found = false,
+                        genre = (string?)null,
+                        applied = false,
+                        genre_status = genreStatus,
+                        reason_code = genreReason,
                         exception_type = genreLookup.ExceptionType,
                         error = genreLookup.Error,
                     },
@@ -1411,20 +1518,29 @@ public sealed class YtDlpBackend : IDownloadBackend
             }
             else
             {
+                genreStatus = genre is null ? "not_found" : "found";
+                genreReason = genre is null ? "genre_not_found" : null;
                 AppLogger.Event(
                     "genre.lookup.completed",
                     genre is null ? "ジャンルは見つかりませんでした。" : "ジャンルを取得しました。",
-                    new { found = genre is not null, genre, applied = genre is not null && config.EmbedMetadata });
+                    new
+                    {
+                        video_id = naming.VideoId,
+                        source_url = naming.SourceUrl,
+                        original_title = naming.OriginalTitle,
+                        uploader = naming.Uploader,
+                        track = naming.Track,
+                        artist = naming.Artist,
+                        query,
+                        found = genre is not null,
+                        genre,
+                        applied = false,
+                        genre_status = genreStatus,
+                        reason_code = genreReason,
+                    });
             }
             if (genre is null)
                 IssueRecorder?.AddNoGenre(request.Url, fileName);
-        }
-        else
-        {
-            AppLogger.Event(
-                "genre.lookup.skipped",
-                "ジャンル照合をスキップしました。",
-                new { enabled = config.GenreLookup, missing_track_or_artist = missingName });
         }
 
         string? hash = null;
@@ -1451,13 +1567,15 @@ public sealed class YtDlpBackend : IDownloadBackend
                 metadata["artist"] = naming.Artist ?? "";
                 metadata["album_artist"] = "";
             }
-            if (!string.IsNullOrEmpty(genre))
-                metadata["genre"] = genre;
+            // yt-dlp --embed-metadata は YouTube categories の "Music" を
+            // genre に書き得るため、未取得時は空文字で明示的に消す。
+            metadata["genre"] = genre ?? "";
         }
 
         if (!string.IsNullOrEmpty(hash))
             metadata["AUDIO_STREAM_SHA256"] = hash;
 
+        bool taggingSucceeded = metadata.Count == 0;
         if (metadata.Count == 0)
         {
             AppLogger.Event(
@@ -1476,10 +1594,22 @@ public sealed class YtDlpBackend : IDownloadBackend
                 bool tagged = await EmbedAudioMetadataAsync(
                         file, metadata, config, request.DlId, ct)
                     .ConfigureAwait(false);
+                taggingSucceeded = tagged;
                 AppLogger.Event(
                     tagged ? "tagging.completed" : "tagging.failed",
                     tagged ? "音声タグの埋め込みが完了しました。" : "音声タグを埋め込めませんでした。",
-                    new { stage = "ffmpeg_postprocess", file = fileName, fields = metadata.Keys.ToArray(), values = metadata },
+                    new
+                    {
+                        stage = "ffmpeg_postprocess",
+                        file = fileName,
+                        fields = metadata.Keys.ToArray(),
+                        values = metadata,
+                        reason_code = tagged
+                            ? null
+                            : config.EmbedMetadata && genre is null
+                                ? "genre_clear_failed"
+                                : "tagging_failed",
+                    },
                     level: tagged ? "INFO" : "WARN");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -1491,14 +1621,51 @@ public sealed class YtDlpBackend : IDownloadBackend
                 AppLogger.Event(
                     "tagging.failed",
                     "音声タグの埋め込み中にエラーが発生しました。",
-                    new { stage = "ffmpeg_postprocess", file = fileName, exception_type = ex.GetType().FullName, error = ex.Message },
+                    new
+                    {
+                        stage = "ffmpeg_postprocess",
+                        file = fileName,
+                        exception_type = ex.GetType().FullName,
+                        error = ex.Message,
+                        reason_code = config.EmbedMetadata && genre is null
+                            ? "genre_clear_failed"
+                            : "tagging_failed",
+                    },
                     level: "ERROR");
             }
         }
 
-        if (placement is not null && !string.IsNullOrEmpty(hash))
+        bool genreClearFailed = config.EmbedMetadata
+            && naming.IsOk
+            && genre is null
+            && !taggingSucceeded;
+        if (naming.IsOk && config.EmbedMetadata && config.GenreLookup)
         {
-            placement.Manifest.AudioStreamSha256 = hash;
+            AppLogger.Event(
+                "genre.applied",
+                "ジャンルタグの適用結果を記録します。",
+                new
+                {
+                    video_id = naming.VideoId,
+                    source_url = naming.SourceUrl,
+                    original_title = naming.OriginalTitle,
+                    uploader = naming.Uploader,
+                    track = naming.Track,
+                    artist = naming.Artist,
+                    genre,
+                    applied = taggingSucceeded,
+                    genre_status = genreStatus,
+                    reason_code = genreClearFailed ? "genre_clear_failed" : genreReason,
+                },
+                level: genreClearFailed ? "ERROR" : "INFO");
+        }
+
+        if (placement is not null)
+        {
+            placement.Manifest.Genre = genre;
+            placement.Manifest.GenreStatus = genreStatus;
+            if (!string.IsNullOrEmpty(hash))
+                placement.Manifest.AudioStreamSha256 = hash;
             try
             {
                 QuarantineService.WriteManifestAtomic(
@@ -1506,12 +1673,14 @@ public sealed class YtDlpBackend : IDownloadBackend
                     placement.Manifest);
                 AppLogger.Event(
                     "quarantine.manifest_updated",
-                    "隔離 manifest に音声ストリームハッシュを記録しました。",
+                    "隔離 manifest を更新しました。",
                     new
                     {
                         item_id = placement.Manifest.ItemId,
                         current_file = placement.Manifest.CurrentFile,
                         manifest_file = Path.GetFileName(placement.ManifestPath),
+                        genre,
+                        genre_status = genreStatus,
                         audio_stream_sha256 = hash,
                     });
             }
@@ -1532,11 +1701,17 @@ public sealed class YtDlpBackend : IDownloadBackend
                         status = placement.Manifest.Status,
                         reasons = placement.Manifest.Reasons,
                         current_file = placement.Manifest.CurrentFile,
+                        genre,
+                        genre_status = genreStatus,
                         audio_stream_sha256 = hash,
                         exception_type = ex.GetType().FullName,
                         error = ex.Message,
                     },
                     level: "ERROR");
+                request.AddFailure(
+                    naming.SourceUrl ?? request.Url,
+                    naming.OriginalTitle,
+                    $"隔離 manifest の更新に失敗しました: {ex.Message}");
             }
         }
 
@@ -1544,6 +1719,142 @@ public sealed class YtDlpBackend : IDownloadBackend
         {
             await EnsureJacketAsync(
                 file, thumbnailFile, entry.Id, config, request.DlId, ct).ConfigureAwait(false);
+        }
+
+        bool quarantineGenre = naming.IsOk
+            && placement is null
+            && config.EmbedMetadata
+            && genre is null
+            && (genreClearFailed
+                || (config.GenreLookup
+                    && config.QuarantineGenreNotFound
+                    && genreReason is not null));
+        if (!quarantineGenre)
+            return file;
+
+        var quarantineReasons = new List<string>();
+        if (genreReason is not null)
+            quarantineReasons.Add(genreReason);
+        if (genreClearFailed)
+            quarantineReasons.Add("genre_clear_failed");
+
+        var genreManifest = new QuarantineManifest
+        {
+            DlId = request.DlId,
+            VideoId = naming.VideoId,
+            SourceUrl = naming.SourceUrl,
+            OriginalTitle = naming.OriginalTitle,
+            Uploader = naming.Uploader,
+            Track = naming.Track,
+            Artist = naming.Artist,
+            Status = NamingService.StatusNeedsReview,
+            Reasons = quarantineReasons,
+            PlaylistTitle = playlistTitle,
+            PlaylistId = playlistId,
+            Genre = null,
+            GenreStatus = genreStatus,
+            AudioStreamSha256 = hash,
+        };
+        try
+        {
+            QuarantinePlacement genrePlacement = QuarantineService.Place(
+                file,
+                config.DownloadDir,
+                Path.GetFileName(file),
+                genreManifest);
+            AppLogger.Event(
+                "quarantine.placed",
+                "ジャンル未取得のため音声ファイルを隔離しました。",
+                new
+                {
+                    dl_id = request.DlId,
+                    item_id = genreManifest.ItemId,
+                    video_id = genreManifest.VideoId,
+                    source_url = genreManifest.SourceUrl,
+                    original_title = genreManifest.OriginalTitle,
+                    uploader = genreManifest.Uploader,
+                    track = genreManifest.Track,
+                    artist = genreManifest.Artist,
+                    status = genreManifest.Status,
+                    reasons = genreManifest.Reasons,
+                    current_file = genreManifest.CurrentFile,
+                    manifest_file = Path.GetFileName(genrePlacement.ManifestPath),
+                    playlist_title = genreManifest.PlaylistTitle,
+                    playlist_id = genreManifest.PlaylistId,
+                    genre = genreManifest.Genre,
+                    genre_status = genreManifest.GenreStatus,
+                    audio_stream_sha256 = hash,
+                },
+                level: "WARN");
+            return genrePlacement.FilePath;
+        }
+        catch (QuarantineManifestException ex)
+        {
+            AppLogger.Event(
+                "quarantine.manifest_failed",
+                "ジャンル隔離ファイルは移動しましたが manifest を書き込めませんでした。",
+                new
+                {
+                    dl_id = request.DlId,
+                    item_id = genreManifest.ItemId,
+                    video_id = genreManifest.VideoId,
+                    source_url = genreManifest.SourceUrl,
+                    original_title = genreManifest.OriginalTitle,
+                    uploader = genreManifest.Uploader,
+                    track = genreManifest.Track,
+                    artist = genreManifest.Artist,
+                    status = genreManifest.Status,
+                    reasons = genreManifest.Reasons,
+                    current_file = genreManifest.CurrentFile,
+                    manifest_file = Path.GetFileName(ex.Placement.ManifestPath),
+                    playlist_title = genreManifest.PlaylistTitle,
+                    playlist_id = genreManifest.PlaylistId,
+                    genre = genreManifest.Genre,
+                    genre_status = genreManifest.GenreStatus,
+                    audio_stream_sha256 = hash,
+                    exception_type = ex.GetType().FullName,
+                    error = ex.Message,
+                    reason_code = "quarantine_manifest_failed",
+                },
+                level: "ERROR");
+            request.AddFailure(
+                naming.SourceUrl ?? request.Url,
+                naming.OriginalTitle,
+                $"ジャンル隔離 manifest の書き込みに失敗しました: {ex.Message}");
+            return ex.Placement.FilePath;
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Event(
+                "quarantine.failed",
+                "ジャンル未取得ファイルの隔離に失敗しました。",
+                new
+                {
+                    dl_id = request.DlId,
+                    item_id = genreManifest.ItemId,
+                    video_id = genreManifest.VideoId,
+                    source_url = genreManifest.SourceUrl,
+                    original_title = genreManifest.OriginalTitle,
+                    uploader = genreManifest.Uploader,
+                    track = genreManifest.Track,
+                    artist = genreManifest.Artist,
+                    status = genreManifest.Status,
+                    reasons = genreManifest.Reasons,
+                    current_file = file,
+                    playlist_title = genreManifest.PlaylistTitle,
+                    playlist_id = genreManifest.PlaylistId,
+                    genre = genreManifest.Genre,
+                    genre_status = genreManifest.GenreStatus,
+                    audio_stream_sha256 = hash,
+                    exception_type = ex.GetType().FullName,
+                    error = ex.Message,
+                },
+                level: "ERROR");
+            request.AddFailure(
+                naming.SourceUrl ?? request.Url,
+                naming.OriginalTitle,
+                $"ジャンル未取得ファイルの隔離に失敗しました: {ex.Message}");
+            return file;
         }
     }
 

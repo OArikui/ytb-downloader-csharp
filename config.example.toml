@@ -60,5 +60,10 @@ cookies = ""
 # MusicBrainz でジャンルを照合する
 genre_lookup = true
 
+# ジャンルを取得できなかった曲（not_found / lookup_failed）を _needs_review へ隔離する
+# 既定 false: 命名が確定した曲はジャンル空欄で通常保存先へ入る
+# embed_metadata = false の場合は照合自体を行わず、この設定でも隔離しない
+quarantine_genre_not_found = false
+
 # 音声ストリームの SHA-256 をメタデータに記録する
 record_audio_hash = true

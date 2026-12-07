@@ -8,7 +8,8 @@ namespace YtbDownloader.Core;
 public sealed class MusicBrainzGenreLookup
 {
     private const string ApiBase = "https://musicbrainz.org/ws/2";
-    private const string UserAgent = "YTB-downloader/0.1.9 (MusicBrainz genre lookup)";
+    private static readonly string UserAgent =
+        $"YTB-downloader/{VersionInfo.AppVersion} (MusicBrainz genre lookup)";
     private static readonly TimeSpan MinRequestInterval = TimeSpan.FromSeconds(1);
 
     private static readonly HttpClient Http = CreateClient();
@@ -49,7 +50,8 @@ public sealed class MusicBrainzGenreLookup
 
         try
         {
-            string query = $"recording:\"{track}\" AND artistname:\"{artist}\"";
+            string query =
+                $"recording:\"{EscapeQueryValue(track)}\" AND artistname:\"{EscapeQueryValue(artist)}\"";
             string searchUrl =
                 $"{ApiBase}/recording?query={Uri.EscapeDataString(query)}&fmt=json&limit=5";
 
@@ -84,7 +86,7 @@ public sealed class MusicBrainzGenreLookup
                 Failed: true,
                 Error: ex.Message,
                 ExceptionType: ex.GetType().FullName);
-            lock (_cache) _cache[cacheKey] = failed;
+            // 一時的な障害をセッション中固定化しないため、失敗はキャッシュしない。
             return failed;
         }
 
@@ -214,6 +216,9 @@ public sealed class MusicBrainzGenreLookup
         return null;
     }
 
+    private static string EscapeQueryValue(string value) =>
+        value.Replace("\\", "\\\\").Replace("\"", "\\\"");
+
     /// <summary>
     /// ジャンルとして意味を成さない汎用名。Python 版の実データで
     /// MusicBrainz の "Music" が最上位に来ることがあるため除外する。
@@ -248,8 +253,8 @@ public sealed class MusicBrainzGenreLookup
                 count = parsed;
             }
 
-            string genreName = name.GetString() ?? "";
-            if (IsMeaninglessGenre(genreName))
+            string genreName = (name.GetString() ?? "").Trim();
+            if (genreName.Length == 0 || IsMeaninglessGenre(genreName))
                 continue;
 
             values.Add((genreName, count));
