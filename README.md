@@ -40,8 +40,8 @@ publish 済み exe で `--version` / `--help` / 実ダウンロード / トレ�
 `v*` タグを push すると、GitHub Actions（`.github/workflows/release.yml`）が自動でビルドと同梱を行います。
 
 ```powershell
-git tag v0.7.0
-git push origin v0.7.0
+git tag v0.8.0
+git push origin v0.8.0
 ```
 
 CI の処理内容:
@@ -54,7 +54,7 @@ CI の処理内容:
 6. GitHub Release を作成し、zip・インストーラとチェックサムを添付
 
 - 成果物: `YtbDownloader-vX.Y.Z-win-x64.zip`（ポータブル版）と `YtbDownloader-vX.Y.Z-win-x64-Setup.exe`（インストーラ版）
-- ハイフン付きタグ（例: `v0.7.0-beta.1`）は prerelease として公開
+- ハイフン付きタグ（例: `v0.8.0-beta.1`）は prerelease として公開
 - `yt-dlp` / `ffmpeg` は同梱しません。PATH 上に置くか、`config.toml` の `yt_dlp_location` / `ffmpeg_location` で指定してください
 - zip 内の `start-tray.bat` は同じ階層の `YtbDownloader.exe` を起動します
 
@@ -69,8 +69,8 @@ CI の処理内容:
 
 ```powershell
 # publish 成果物を dist\stage に揃えてから
-ISCC.exe /DAppVersion=0.7.0 installer\YtbDownloader.iss
-# -> dist\YtbDownloader-v0.7.0-win-x64-Setup.exe
+ISCC.exe /DAppVersion=0.8.0 installer\YtbDownloader.iss
+# -> dist\YtbDownloader-v0.8.0-win-x64-Setup.exe
 ```
 
 ## ログ
@@ -91,13 +91,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\smoke-test.ps1
 
 | コンポーネント | 状態 |
 |---|---|
-| Queue | 実装済み（FIFO/priority/pause/resume/status、archive skip、例外継続、失敗の記録・通知） |
+| Queue | 実装済み（FIFO/priority/pause/resume/status、archive skip、例外継続、失敗の記録・通知、オフライン一時停止・再開） |
 | Clipboard | 実装済み（YouTube URL 抽出、末尾句読点除去） |
 | Core | 実装済み（yt-dlp 実行、playlist/index、部分失敗の継続、metadata-only audio 命名と隔離、メタデータ、MusicBrainz、音声ハッシュ、403 診断） |
 | TrayApp + ControlWindow | 実装済み（NotifyIcon、タイトル先行取得、単動画の優先実行、件数/進捗/速度表示、index 付きスクロール一覧、yt-dlp オプション透過） |
 | ToastWindow | 実装済み（自動 dismiss、実行中更新、ControlWindow 上に配置） |
 | Config | 実装済み（Tomlyn による TOML 読込、パス解決、型/値検証） |
-| Main/CLI | 実装済み（URL/--mode/--config/--linklist/--quarantine/--tray、env URL、アーカイブ事前スキップ、一部失敗を含む集計終了コード、トレイ起動時の yt-dlp オプション透過） |
+| Main/CLI | 実装済み（URL/--mode/--config/--linklist/--quarantine/--tray、env URL、アーカイブ事前スキップ、一部失敗を含む集計終了コード、トレイ起動時の yt-dlp オプション透過、オフライン時の即エラー終了） |
 
 ## 使い方
 
@@ -178,6 +178,24 @@ audio モードでは、`track` と `artist` のメタデータが両方取得�
   「[1] ダウンロード失敗」にも記録し、トーストで通知します。
 - `--download-archive` により、失敗した曲は次回の実行で自動的に再試行されます。
 - リンクリスト実行時の終了コードは、1件でも失敗または一部失敗があれば 1 です。
+
+### オフライン時の一時停止・再開
+
+- トレイのキューは、インターネット切断時に処理を一時停止し、再接続後に自動で続行します。
+  切断の検知は OS の接続状態と、yt-dlp のネットワーク系エラー（名前解決失敗、
+  接続タイムアウト／リセット、ネットワーク到達不能等）の両方から行います。
+  403・404・非公開動画・年齢制限などの非ネットワーク系エラーはオフライン扱いにしません。
+- 切断時、実行中の yt-dlp は中断します。途中ファイルは残し、再開時は `--continue` で
+  途中から続行します。中断したタスクはキューの先頭に戻します。タイトルの先行取得も
+  オフライン中は失敗扱いにせず、再接続後に再試行します。ログに `network.offline` と
+  `queue.paused_offline` を、再接続時に `network.online` を記録します。
+  トレイのツールチップと管理ウィンドウにも `[オフライン]` と表示します。
+- `offline_pause = false` にすると、トレイでもオフライン時に待機せず、その場で失敗として扱います。
+  再接続の検知間隔は `connectivity_check_interval_seconds`（既定 10 秒）で変えられます。
+- CLI（単発 URL／リンクリスト）は待機せず、切断時にエラー終了します。開始時にオフラインの場合も
+  即エラー終了します。実行中の切断では、その時点で中断して「オフラインのため中断しました」旨を
+  ログと標準エラーに出します。リンクリストの場合は残りの項目を処理しません。
+  終了コードは他のダウンロード失敗と同じ 1 です（2 は引数・設定エラー用）。
 
 ### トレイ入力のオプション
 

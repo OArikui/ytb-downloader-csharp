@@ -1,7 +1,10 @@
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text.Json;
 using YtbDownloader.Cli;
+using YtbDownloader.Config;
 using YtbDownloader.Core;
+using YtbDownloader.Queue;
 
 int fail = 0;
 void Check(string name, bool condition, string detail = "")
@@ -167,5 +170,137 @@ var genres = (List<string>)sortedGenres.Invoke(
     null, new object[] { genreDoc.RootElement, "genres" })!;
 Check("Music genre excluded", genres.SequenceEqual(["J-Pop"]), string.Join(",", genres));
 
+// --- v0.8.0 offline pause/resume: network error classification ---
+Check("classifier dns failure",
+    NetworkErrorClassifier.IsNetworkError(
+        "ERROR: [youtube] abc12345678: Unable to download webpage: <urlopen error [Errno 11001] getaddrinfo failed>"));
+Check("classifier name resolution",
+    NetworkErrorClassifier.IsNetworkError(
+        "ERROR: [youtube] abc12345678: Unable to download webpage: <urlopen error [Errno -3] Temporary failure in name resolution>"));
+Check("classifier timeout",
+    NetworkErrorClassifier.IsNetworkError(
+        "ERROR: [youtube] abc12345678: Unable to download webpage: <urlopen error [Errno 110] Connection timed out>"));
+Check("classifier reset",
+    NetworkErrorClassifier.IsNetworkError(
+        "ERROR: Unable to download webpage: <urlopen error [Errno 104] Connection reset by peer>"));
+Check("classifier unreachable",
+    NetworkErrorClassifier.IsNetworkError(
+        "ERROR: [youtube] abc12345678: Unable to download webpage: <urlopen error [Errno 101] Network is unreachable>"));
+Check("classifier no route",
+    NetworkErrorClassifier.IsNetworkError(
+        "ERROR: [youtube] abc12345678: Unable to download webpage: <urlopen error [Errno 113] No route to host>"));
+Check("classifier 403 not network",
+    !NetworkErrorClassifier.IsNetworkError(
+        "ERROR: [youtube] abc12345678: Unable to download webpage: HTTP Error 403: Forbidden"));
+Check("classifier 404 not network",
+    !NetworkErrorClassifier.IsNetworkError(
+        "ERROR: [youtube] abc12345678: Unable to download webpage: HTTP Error 404: Not Found"));
+Check("classifier private not network",
+    !NetworkErrorClassifier.IsNetworkError(
+        "ERROR: [youtube] abc12345678: Private video. Sign in if you've been granted access to this video"));
+Check("classifier age restriction not network",
+    !NetworkErrorClassifier.IsNetworkError(
+        "ERROR: [youtube] abc12345678: Sign in to confirm your age"));
+Check("classifier empty not network",
+    !NetworkErrorClassifier.IsNetworkError(null) && !NetworkErrorClassifier.IsNetworkError(""));
+Check("classifier http exception",
+    NetworkErrorClassifier.IsNetworkException(
+        new HttpRequestException("x", new SocketException(11001))));
+Check("classifier socket exception",
+    NetworkErrorClassifier.IsNetworkException(new SocketException(10060)));
+Check("classifier generic exception not network",
+    !NetworkErrorClassifier.IsNetworkException(new InvalidOperationException("x")));
+Check("classifier caller cancellation not network",
+    !NetworkErrorClassifier.IsNetworkException(
+        new OperationCanceledException(), new CancellationToken(canceled: true)));
+Check("classifier http 503 not network",
+    !NetworkErrorClassifier.IsNetworkException(
+        new HttpRequestException("x", null, System.Net.HttpStatusCode.ServiceUnavailable)));
+Check("classifier http no status is network",
+    NetworkErrorClassifier.IsNetworkException(new HttpRequestException("x")));
+Check("offline exception is invalid operation",
+    new OfflineException("x") is InvalidOperationException);
+
+// --- v0.8.0 offline pause/resume: queue with fake monitor + fake backend ---
+// 実ネットワークの切断には依存しない。偽モニタでオフライン→オンラインを再現する。
+string queueRoot = Path.Combine(Path.GetTempPath(), "ytb-requirements-queue-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(queueRoot);
+try
+{
+    var fakeMonitor = new FakeConnectivityMonitor { IsOnline = false };
+    var fakeBackend = new FakeOfflineBackend { Monitor = fakeMonitor, FailDownloadTimes = 1 };
+    var queueConfig = new AppConfig
+    {
+        DownloadDir = Path.Combine(queueRoot, "downloads"),
+        ArchiveFile = Path.Combine(queueRoot, "archive.txt"),
+        LogDir = Path.Combine(queueRoot, "logs"),
+        FfmpegLocation = "ffmpeg",
+        OfflinePause = true,
+        ConnectivityCheckIntervalSeconds = 1,
+    };
+    var queue = new DownloadQueue(queueConfig, fakeBackend, fakeMonitor);
+    bool seenOffline = false;
+    queue.StatusChanged += status => { if (status.IsOffline) seenOffline = true; };
+    queue.Start();
+    DownloadRequest queued = queue.Enqueue("https://www.youtube.com/watch?v=fake12345", "video");
+    Thread.Sleep(2500);
+    Check("queue does not start while offline", fakeBackend.DownloadCalls == 0,
+        fakeBackend.DownloadCalls.ToString());
+    Check("queue reports offline", queue.Status().IsOffline);
+    Check("probe waits for reconnect", !queued.TitleProbed);
+    fakeMonitor.IsOnline = true;
+    bool done = SpinWait.SpinUntil(() => queued.Done, TimeSpan.FromSeconds(15));
+    Check("queue resumes after reconnect", done);
+    Check("interrupted download retried", fakeBackend.DownloadCalls == 2,
+        fakeBackend.DownloadCalls.ToString());
+    Check("queue completed count", queue.Status().CompletedCount == 1,
+        queue.Status().CompletedCount.ToString());
+    Check("queue online after reconnect", !queue.Status().IsOffline);
+    Check("offline status observed", seenOffline);
+    // プローブの再試行はダウンロードとは別タスクのため、完了を待ってから判定する。
+    bool probed = SpinWait.SpinUntil(() => queued.TitleProbed, TimeSpan.FromSeconds(10));
+    Check("probe retried after reconnect",
+        probed && queued.Title == "Fake Title", queued.Title ?? "null");
+    queue.Stop();
+}
+finally
+{
+    try { Directory.Delete(queueRoot, recursive: true); } catch { }
+}
+
 Console.WriteLine(fail == 0 ? "ALL PASS" : $"{fail} FAILED");
 return fail == 0 ? 0 : 1;
+
+sealed class FakeConnectivityMonitor : IConnectivityMonitor
+{
+    public bool IsOnline { get; set; } = true;
+}
+
+sealed class FakeOfflineBackend : IDownloadBackend
+{
+    public required FakeConnectivityMonitor Monitor { get; init; }
+    public int DownloadCalls { get; private set; }
+    public int FailDownloadTimes { get; init; } = 1;
+
+    public Task<DownloadInfo> ProbeAsync(
+        DownloadRequest request, AppConfig config, CancellationToken ct = default)
+    {
+        if (!Monitor.IsOnline)
+            throw new OfflineException("fake offline probe");
+        return Task.FromResult(new DownloadInfo("single", "Fake Title", "fake12345"));
+    }
+
+    public Task DownloadAsync(
+        DownloadRequest request,
+        AppConfig config,
+        Action<DownloadInfo>? infoCallback,
+        Action<DownloadProgress>? progressCallback = null,
+        CancellationToken ct = default)
+    {
+        DownloadCalls++;
+        if (DownloadCalls <= FailDownloadTimes)
+            throw new OfflineException("fake offline download");
+        request.SavedFiles.Add(Path.Combine(config.DownloadDir, "Fake Title [fake12345].mp4"));
+        return Task.CompletedTask;
+    }
+}

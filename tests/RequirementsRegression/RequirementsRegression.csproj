@@ -12,5 +12,16 @@
     <Compile Include="..\..\src\YtbDownloader\Core\QuarantineService.cs" Link="QuarantineService.cs" />
     <Compile Include="..\..\src\YtbDownloader\Cli\CliOptions.cs" Link="CliOptions.cs" />
     <Compile Include="..\..\src\YtbDownloader\Core\MusicBrainzGenreLookup.cs" Link="MusicBrainzGenreLookup.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Core\NetworkErrorClassifier.cs" Link="NetworkErrorClassifier.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Core\OfflineException.cs" Link="OfflineException.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Core\IConnectivityMonitor.cs" Link="IConnectivityMonitor.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Core\IDownloadBackend.cs" Link="IDownloadBackend.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Core\YtDlpBackend.cs" Link="YtDlpBackend.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Queue\DownloadQueue.cs" Link="DownloadQueue.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Queue\DownloadRequest.cs" Link="DownloadRequest.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Queue\QueueStatus.cs" Link="QueueStatus.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Logging\AppLogger.cs" Link="AppLogger.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Tray\TrayIssueRecorder.cs" Link="TrayIssueRecorder.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Config\AppConfig.cs" Link="AppConfig.cs" />
   </ItemGroup>
 </Project>

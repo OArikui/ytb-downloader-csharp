@@ -9,6 +9,7 @@ public sealed class DownloadQueue
 {
     private readonly AppConfig _config;
     private readonly IDownloadBackend _backend;
+    private readonly IConnectivityMonitor _connectivity;
     private readonly object _lock = new();
     private readonly List<DownloadRequest> _queue = [];
     private readonly AutoResetEvent _newItems = new(false);
@@ -17,6 +18,7 @@ public sealed class DownloadQueue
     private CancellationTokenSource? _cts;
     private Task? _worker;
     private bool _paused;
+    private bool _offlinePaused;
     private DownloadRequest? _running;
     private long _nextSequence;
     private int _completed;
@@ -33,11 +35,19 @@ public sealed class DownloadQueue
     /// </summary>
     public event Action<DownloadRequest>? DownloadFailed;
 
-    public DownloadQueue(AppConfig config, IDownloadBackend backend)
+    public DownloadQueue(
+        AppConfig config,
+        IDownloadBackend backend,
+        IConnectivityMonitor? connectivityMonitor = null)
     {
         _config = config;
         _backend = backend;
+        _connectivity = connectivityMonitor ?? new SystemConnectivityMonitor();
     }
+
+    /// <summary>再接続の検知ポーリング間隔。設定値の下限は 1 秒。</summary>
+    private TimeSpan ConnectivityCheckInterval =>
+        TimeSpan.FromSeconds(Math.Max(1, _config.ConnectivityCheckIntervalSeconds));
 
     public void Start()
     {
@@ -110,7 +120,7 @@ public sealed class DownloadQueue
     {
         lock (_lock)
         {
-            if (_paused || _queue.Count == 0) return null;
+            if (_paused || _offlinePaused || _queue.Count == 0) return null;
 
             // 単動画は常にプレイリストより先に処理する。
             // 未取得(サイズ不明)のものは単動画とプレイリストの間に入れる。
@@ -159,11 +169,61 @@ public sealed class DownloadQueue
     {
         lock (_lock)
         {
-            return new QueueStatus(_running, _queue.ToArray(), _paused, _completed);
+            return new QueueStatus(_running, _queue.ToArray(), _paused, _completed, _offlinePaused);
         }
     }
 
-    private async Task ResolveTitleAsync(DownloadRequest req)
+    /// <summary>
+    /// オフライン一時停止の状態遷移。遷移時に一度だけ
+    /// network.offline / queue.paused_offline / network.online を記録する。
+    /// 手動の一時停止とは別枠で、再接続時に自動で解除される。
+    /// </summary>
+    private void SetOfflinePaused(bool offline)
+    {
+        bool changed;
+        lock (_lock)
+        {
+            changed = _offlinePaused != offline;
+            _offlinePaused = offline;
+        }
+        if (!changed)
+            return;
+
+        if (offline)
+        {
+            AppLogger.Event("network.offline", "ネットワークが切断されました。", level: "WARN");
+            AppLogger.Event(
+                "queue.paused_offline",
+                "オフラインのためキューを一時停止しました。再接続後に自動で再開します。",
+                level: "WARN");
+        }
+        else
+        {
+            AppLogger.Event("network.online", "ネットワークに再接続しました。キューを再開します。");
+        }
+        EmitStatus();
+    }
+
+    /// <summary>
+    /// 再接続するまでポーリングで待つ。すでにオンラインなら即座に戻る。
+    /// 停止要求が来たら OperationCanceledException で抜ける。
+    /// </summary>
+    private async Task WaitForReconnectAsync(CancellationToken ct)
+    {
+        SetOfflinePaused(true);
+        while (!ct.IsCancellationRequested)
+        {
+            if (_connectivity.IsOnline)
+            {
+                SetOfflinePaused(false);
+                return;
+            }
+            await Task.Delay(ConnectivityCheckInterval, ct).ConfigureAwait(false);
+        }
+        ct.ThrowIfCancellationRequested();
+    }
+
+    private async Task ResolveTitleAsync(DownloadRequest req, int attempt = 0)
     {
         using var logScope = AppLogger.BeginDownload(req.DlId);
         CancellationToken ct = _probeCts.Token;
@@ -202,6 +262,29 @@ public sealed class DownloadQueue
         {
             // 停止中のプローブは無視する。
         }
+        catch (OfflineException ex)
+        {
+            // オフライン中のプローブ失敗は失敗扱いにせず、再接続後に再試行する。
+            AppLogger.Warn($"タイトルの取得をオフラインのため延期します: {req.Url}: {ex.Message}");
+            if (attempt < 3)
+            {
+                try
+                {
+                    await WaitForReconnectAsync(ct).ConfigureAwait(false);
+                    await ResolveTitleAsync(req, attempt + 1).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    // 停止中の再試行は無視する。
+                }
+            }
+            else
+            {
+                AppLogger.Warn($"タイトルの取得を諦めました: {req.Url}");
+                lock (_lock) req.TitleProbed = true;
+                EmitStatus();
+            }
+        }
         catch (Exception ex)
         {
             AppLogger.Warn($"タイトルの取得に失敗しました: {req.Url}: {ex.Message}");
@@ -214,6 +297,19 @@ public sealed class DownloadQueue
     {
         while (!ct.IsCancellationRequested)
         {
+            if (_config.OfflinePause && !_connectivity.IsOnline)
+            {
+                try
+                {
+                    await WaitForReconnectAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    // 停止時はそのまま抜ける。
+                }
+                continue;
+            }
+
             var item = PopNext();
             if (item is null)
             {
@@ -226,9 +322,41 @@ public sealed class DownloadQueue
             {
                 AppLogger.Event("queue.processing.started", "キューからダウンロード要求を取り出しました。",
                     new { mode = item.Mode, sequence = item.Sequence, video_id = item.VideoId });
+                bool requeued = false;
                 try
                 {
                     await RunAsync(item, ct).ConfigureAwait(false);
+                }
+                catch (OfflineException ex) when (_config.OfflinePause)
+                {
+                    // 実行中の yt-dlp は中断され、途中ファイルは残る。
+                    // --continue 付きで再実行するため、中断したタスクは
+                    // 先頭に戻し、再接続後に途中から続行する。
+                    AppLogger.Warn(
+                        $"オフラインのためダウンロードを中断しました: {item.Url} " +
+                        $"(再接続後に先頭から続行します): {ex.Message}");
+                    lock (_lock)
+                    {
+                        if (ReferenceEquals(_running, item)) _running = null;
+                        _queue.Insert(0, item);
+                    }
+                    requeued = true;
+                    try
+                    {
+                        await WaitForReconnectAsync(ct).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        // 停止時はそのまま抜ける。
+                    }
+                }
+                catch (OfflineException ex)
+                {
+                    // offline_pause=false: オフラインでも待機せず失敗として扱う。
+                    item.Error = ex.Message;
+                    if (!item.HasFailures)
+                        item.AddFailure(item.Url, item.Title, ex.Message);
+                    AppLogger.Exception("キューの処理に失敗しました。", ex);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
@@ -246,12 +374,15 @@ public sealed class DownloadQueue
                 }
                 finally
                 {
-                    ReportFailures(item);
-                    lock (_lock)
+                    if (!requeued)
                     {
-                        if (ReferenceEquals(_running, item)) _running = null;
-                        item.Done = true;
-                        _completed++;
+                        ReportFailures(item);
+                        lock (_lock)
+                        {
+                            if (ReferenceEquals(_running, item)) _running = null;
+                            item.Done = true;
+                            _completed++;
+                        }
                     }
                     EmitStatus();
                 }

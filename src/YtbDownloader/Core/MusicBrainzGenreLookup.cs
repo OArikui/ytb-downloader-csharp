@@ -16,7 +16,7 @@ public sealed class MusicBrainzGenreLookup
     private static readonly object RateLock = new();
     private static DateTime _lastRequestUtc = DateTime.MinValue;
 
-    private readonly Dictionary<string, (string? Genre, bool Failed, string? Error, string? ExceptionType)> _cache =
+    private readonly Dictionary<string, (string? Genre, bool Failed, string? Error, string? ExceptionType, bool NetworkError)> _cache =
         new(StringComparer.OrdinalIgnoreCase);
 
     private static HttpClient CreateClient()
@@ -31,20 +31,21 @@ public sealed class MusicBrainzGenreLookup
         string? Genre,
         bool Failed,
         string? Error,
-        string? ExceptionType)> LookupGenreAsync(
+        string? ExceptionType,
+        bool NetworkError)> LookupGenreAsync(
         string track,
         string artist,
         CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(track) || string.IsNullOrWhiteSpace(artist))
-            return (null, false, null, null);
+            return (null, false, null, null, false);
 
         string cacheKey = $"{track}\u001f{artist}";
         lock (_cache)
         {
             if (_cache.TryGetValue(
                     cacheKey,
-                    out (string? Genre, bool Failed, string? Error, string? ExceptionType) cached))
+                    out (string? Genre, bool Failed, string? Error, string? ExceptionType, bool NetworkError) cached))
                 return cached;
         }
 
@@ -68,7 +69,8 @@ public sealed class MusicBrainzGenreLookup
                         Genre: (string?)genre,
                         Failed: false,
                         Error: (string?)null,
-                        ExceptionType: (string?)null);
+                        ExceptionType: (string?)null,
+                        NetworkError: false);
                     lock (_cache) _cache[cacheKey] = result;
                     return result;
                 }
@@ -85,7 +87,10 @@ public sealed class MusicBrainzGenreLookup
                 Genre: (string?)null,
                 Failed: true,
                 Error: ex.Message,
-                ExceptionType: ex.GetType().FullName);
+                ExceptionType: ex.GetType().FullName,
+                // 例外オブジェクトで分類する。503 等の応答あり失敗は
+                // HttpRequestException でもネットワーク系にしない。
+                NetworkError: NetworkErrorClassifier.IsNetworkException(ex, ct));
             // 一時的な障害をセッション中固定化しないため、失敗はキャッシュしない。
             return failed;
         }
@@ -94,7 +99,8 @@ public sealed class MusicBrainzGenreLookup
             Genre: (string?)null,
             Failed: false,
             Error: (string?)null,
-            ExceptionType: (string?)null);
+            ExceptionType: (string?)null,
+            NetworkError: false);
         lock (_cache) _cache[cacheKey] = notFound;
         return notFound;
     }

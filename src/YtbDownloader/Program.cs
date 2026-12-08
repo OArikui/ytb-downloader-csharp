@@ -112,6 +112,11 @@ internal static class Program
 
             var downloadBackend = new YtDlpBackend();
 
+            // CLI は待機して再接続を待たない。開始時にオフラインなら即エラー終了する。
+            // 終了コードは他のダウンロード失敗と同じ 1（2 は引数・設定エラー用）。
+            if (!new SystemConnectivityMonitor().IsOnline)
+                return FailOffline();
+
             if (options.LinkListPath is not null)
             {
                 IReadOnlyList<LinkListItem> items = LinkListLoader.Load(options.LinkListPath);
@@ -154,6 +159,13 @@ internal static class Program
                                 $"({request.FailureCount}件)");
                         }
                     }
+                    catch (OfflineException)
+                    {
+                        // 実行中の切断: 残りの項目を処理せず、その場で中断してエラー終了する。
+                        AppLogger.Warn(
+                            $"リンクリストの処理を中断します（残りは未処理です）: {url}");
+                        return FailOffline();
+                    }
                     catch (Exception ex)
                     {
                         failed++;
@@ -182,8 +194,15 @@ internal static class Program
                 return 2;
             }
 
-            DownloadRequest singleRequest =
-                RunDownload(singleUrl, singleMode, config, downloadBackend);
+            DownloadRequest singleRequest;
+            try
+            {
+                singleRequest = RunDownload(singleUrl, singleMode, config, downloadBackend);
+            }
+            catch (OfflineException)
+            {
+                return FailOffline();
+            }
             if (singleRequest.HasFailures)
             {
                 AppLogger.Warn(
@@ -206,6 +225,18 @@ internal static class Program
         {
             AppLogger.Shutdown();
         }
+    }
+
+    /// <summary>
+    /// オフライン中断の共通終了処理。ログと標準エラーに出し、終了コード 1 で終える。
+    /// 1 は他のダウンロード失敗と同じ区分（2 は引数・設定エラー用）。
+    /// </summary>
+    private static int FailOffline()
+    {
+        const string message = "オフラインのため中断しました。ネットワークに接続してから再度実行してください。";
+        AppLogger.Error(message);
+        Console.Error.WriteLine(message);
+        return 1;
     }
 
     private static void WaitForKeyPressIfConsoleAvailable()

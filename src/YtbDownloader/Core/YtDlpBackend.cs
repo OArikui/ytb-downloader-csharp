@@ -107,6 +107,11 @@ public sealed class YtDlpBackend : IDownloadBackend
                 .ConfigureAwait(false);
             if (result.ExitCode != 0 || string.IsNullOrWhiteSpace(result.Stdout))
             {
+                if (NetworkErrorClassifier.IsNetworkError(result.Stderr))
+                {
+                    throw new OfflineException(
+                        "ネットワークに接続できません。オフラインのためタイトル取得を中断しました。");
+                }
                 AppLogger.Event(
                     "metadata.probe.failed",
                     "キュー表示用のメタデータを取得できませんでした。",
@@ -180,8 +185,17 @@ public sealed class YtDlpBackend : IDownloadBackend
             AppLogger.Event("metadata.probe.cancelled", "メタデータ取得がキャンセルされました。", level: "WARN");
             throw;
         }
+        catch (OfflineException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
+            if (NetworkErrorClassifier.IsNetworkException(ex, ct))
+            {
+                throw new OfflineException(
+                    "ネットワークに接続できません。オフラインのためタイトル取得を中断しました。", ex);
+            }
             AppLogger.Event(
                 "metadata.probe.failed",
                 "キュー表示用のメタデータ取得に失敗しました。",
@@ -481,6 +495,9 @@ public sealed class YtDlpBackend : IDownloadBackend
                 : new Dictionary<string, ThumbnailFingerprint>(StringComparer.OrdinalIgnoreCase);
         var ownedThumbnailFiles = new List<string>();
         ProcessResult result;
+        // 一部ファイルが取得できたうえでのネットワーク中断は、取得済み
+        // ファイルの後処理を終えてからオフライン中断として投げる。
+        bool networkInterrupted = false;
         try
         {
             result = await RunProcessAsync(
@@ -525,8 +542,15 @@ public sealed class YtDlpBackend : IDownloadBackend
                 thumbnailSearchDir, preexistingThumbnailFiles, hashThumbnailContents));
 
         // 終了コードにかかわらず、stderr の項目単位エラーを記録する。
-        RecordDownloadFailures(
-            request, extraction, result.Stderr, result.ExitCode != 0);
+        // ただしネットワーク系の失敗は再試行する前提のため記録しない。
+        // （記録すると再試行後の成功時にも失敗扱いが残ってしまう）
+        bool networkError = result.ExitCode != 0
+            && NetworkErrorClassifier.IsNetworkError(result.Stderr);
+        if (!networkError)
+        {
+            RecordDownloadFailures(
+                request, extraction, result.Stderr, result.ExitCode != 0);
+        }
         if (result.ExitCode != 0)
         {
             Log403Diagnostics(result.Stderr, config);
@@ -548,10 +572,21 @@ public sealed class YtDlpBackend : IDownloadBackend
                 if (taggingRequested)
                     AppLogger.Event("tagging.failed", "yt-dlpによるタグ処理に失敗しました。",
                         new { stage = "yt_dlp", exit_code = result.ExitCode }, level: "WARN");
+                if (networkError)
+                {
+                    throw new OfflineException(
+                        "ネットワークに接続できません。オフラインのためダウンロードを中断しました。");
+                }
                 throw new InvalidOperationException(
                     $"yt-dlp の実行に失敗しました（終了コード {result.ExitCode}）: " +
                     Tail(result.Stderr, 2000));
             }
+
+            // 取得できたファイルがある場合も、stderr がネットワーク系なら
+            // 残りの項目は未処理のまま中断されたものとして扱う。
+            // 取得済みファイルの後処理を終えてから投げるため、ここでは記録だけする。
+            if (networkError)
+                networkInterrupted = true;
 
             // v0.3.0 partial-failure contract: keep successful files and report failures.
             if (conversionRequested)
@@ -917,6 +952,12 @@ public sealed class YtDlpBackend : IDownloadBackend
                     {
                         throw;
                     }
+                    catch (OfflineException)
+                    {
+                        // ジャンル照合等のネットワーク中断は、その場で
+                        // 失敗扱いにせずキューへ返して再接続を待たせる。
+                        throw;
+                    }
                     catch (Exception ex)
                     {
                         AppLogger.Event(
@@ -965,6 +1006,12 @@ public sealed class YtDlpBackend : IDownloadBackend
                         new { deleted_file_count = removedThumbnails });
                 }
             }
+        }
+
+        if (networkInterrupted)
+        {
+            throw new OfflineException(
+                "ネットワークに接続できません。オフラインのためダウンロードを中断しました。");
         }
 
         AppLogger.Info("ダウンロード処理が完了しました。");
@@ -1198,6 +1245,11 @@ public sealed class YtDlpBackend : IDownloadBackend
             // JSON が得られている場合は取得できた項目で続行する。
             if (string.IsNullOrWhiteSpace(result.Stdout))
             {
+                if (NetworkErrorClassifier.IsNetworkError(result.Stderr))
+                {
+                    throw new OfflineException(
+                        "ネットワークに接続できません。オフラインのため動画情報の取得を中断しました。");
+                }
                 throw new InvalidOperationException(
                     "動画情報を取得できませんでした: " + Tail(result.Stderr, 2000));
             }
@@ -1207,7 +1259,14 @@ public sealed class YtDlpBackend : IDownloadBackend
                 "取得できた項目のみ処理します。");
         }
         if (string.IsNullOrWhiteSpace(result.Stdout))
+        {
+            if (NetworkErrorClassifier.IsNetworkError(result.Stderr))
+            {
+                throw new OfflineException(
+                    "ネットワークに接続できません。オフラインのため動画情報の取得を中断しました。");
+            }
             throw new InvalidOperationException("動画情報を取得できませんでした。");
+        }
 
         using JsonDocument document = JsonDocument.Parse(result.Stdout);
         JsonElement root = document.RootElement;
@@ -1515,6 +1574,14 @@ public sealed class YtDlpBackend : IDownloadBackend
                         error = genreLookup.Error,
                     },
                     level: "WARN");
+                // MusicBrainz への HTTP 問い合わせのネットワーク失敗は、
+                // 照合失敗として片付けずオフライン中断として扱う。
+                // 503 等の応答あり失敗は NetworkError=false のためここでは投げない。
+                if (genreLookup.NetworkError)
+                {
+                    throw new OfflineException(
+                        "ネットワークに接続できません。オフラインのためジャンル照合を中断しました。");
+                }
             }
             else
             {

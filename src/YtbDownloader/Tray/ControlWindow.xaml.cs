@@ -26,7 +26,9 @@ public partial class ControlWindow : Window
             ? $"実行中 ({status.CompletedCount}/{total}完了, 待ち {status.Queued.Count}): " +
               TrayApp.DescribeRunning(status.Running)
             : $"待機中 (待ち {status.Queued.Count}件, 完了 {status.CompletedCount}件)";
-        StatusText.Text = status.Paused ? progress + " [一時停止]" : progress;
+        StatusText.Text = status.IsOffline
+            ? progress + " [オフライン]"
+            : status.Paused ? progress + " [一時停止]" : progress;
 
         var items = status.Queued.Count == 0
             ? new[] { "(キューなし)" }
