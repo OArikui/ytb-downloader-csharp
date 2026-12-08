@@ -4,4 +4,5 @@ public sealed record QueueStatus(
     DownloadRequest? Running,
     IReadOnlyList<DownloadRequest> Queued,
     bool Paused,
-    int CompletedCount = 0);
+    int CompletedCount = 0,
+    bool IsOffline = false);

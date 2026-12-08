@@ -53,6 +53,10 @@ public static class ConfigLoader
         if (audioBitrate <= 0)
             throw new InvalidOperationException("audio_bitrate は正の整数で指定してください。");
 
+        int connectivityCheckIntervalSeconds = GetInt(table, "connectivity_check_interval_seconds", 10);
+        if (connectivityCheckIntervalSeconds < 1)
+            throw new InvalidOperationException("connectivity_check_interval_seconds は 1 以上の整数で指定してください。");
+
         int? audioBitDepth = GetOptionalInt(table, "audio_bit_depth");
         if (audioBitDepth is not null && audioBitDepth is not (16 or 24 or 32))
             throw new InvalidOperationException("audio_bit_depth は 16、24、32 のいずれかで指定してください。");
@@ -91,6 +95,8 @@ public static class ConfigLoader
             GenreLookup = GetBool(table, "genre_lookup", true),
             QuarantineGenreNotFound = GetBool(table, "quarantine_genre_not_found", false),
             RecordAudioHash = GetBool(table, "record_audio_hash", true),
+            OfflinePause = GetBool(table, "offline_pause", true),
+            ConnectivityCheckIntervalSeconds = connectivityCheckIntervalSeconds,
         };
     }
 

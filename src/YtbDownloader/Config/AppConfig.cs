@@ -23,6 +23,8 @@ public sealed record AppConfig
     public bool GenreLookup { get; init; } = true;
     public bool QuarantineGenreNotFound { get; init; }
     public bool RecordAudioHash { get; init; } = true;
+    public bool OfflinePause { get; init; } = true;
+    public int ConnectivityCheckIntervalSeconds { get; init; } = 10;
 
     public static AppConfig CreateDefault(string appDir) => new()
     {

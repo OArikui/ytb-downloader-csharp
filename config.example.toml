@@ -67,3 +67,10 @@ quarantine_genre_not_found = false
 
 # 音声ストリームの SHA-256 をメタデータに記録する
 record_audio_hash = true
+
+# オフライン時にトレイキューを一時停止し、再接続後に自動で再開する
+# 既定 true: false の場合はオフラインでも待機せず、その場で失敗として扱う
+offline_pause = true
+
+# 再接続の検知ポーリング間隔（秒）
+connectivity_check_interval_seconds = 10
