@@ -469,6 +469,9 @@ public sealed class YtDlpBackend : IDownloadBackend
             ? Path.Combine(config.DownloadDir, playlistDirectoryName)
             : config.DownloadDir;
         Directory.CreateDirectory(outputDir);
+        // プレイリスト／アルバム由来の隔離はリストフォルダ内の
+        // _needs_review へ、単曲はトップレベルへ入れる。
+        string? listDirectory = extraction.IsPlaylist ? outputDir : null;
 
         string? thumbnailWorkDir = null;
         bool isolatedThumbnailOutput = request.Mode == "audio" && config.AudioFormat == "mp3"
@@ -900,7 +903,8 @@ public sealed class YtDlpBackend : IDownloadBackend
                         file,
                         config.DownloadDir,
                         quarantineName,
-                        manifest);
+                        manifest,
+                        listDirectory: listDirectory);
                     file = placement.FilePath;
                     IssueRecorder?.AddNoName(request.Url, Path.GetFileName(file));
                     AppLogger.Event(
@@ -1061,6 +1065,7 @@ public sealed class YtDlpBackend : IDownloadBackend
                             placement,
                             extraction.IsPlaylist ? extraction.Title : null,
                             extraction.IsPlaylist ? extraction.Id : null,
+                            listDirectory,
                             config,
                             ct).ConfigureAwait(false);
                         if (!string.Equals(file, finalFile, StringComparison.OrdinalIgnoreCase))
@@ -1677,6 +1682,7 @@ public sealed class YtDlpBackend : IDownloadBackend
         QuarantinePlacement? placement,
         string? playlistTitle,
         string? playlistId,
+        string? listDirectory,
         AppConfig config,
         CancellationToken ct)
     {
@@ -1880,7 +1886,11 @@ public sealed class YtDlpBackend : IDownloadBackend
                 // yt-dlp が埋めた推測値を持ち越さず、取得できた値だけを残す。
                 metadata["title"] = Path.GetFileNameWithoutExtension(file);
                 metadata["track"] = naming.Track ?? "";
-                metadata["artist"] = naming.Artist ?? "";
+                // artist タグでも一覧の重複を除去する（ファイル名側は
+                // NamingService.BuildAudioName で除去済み）。
+                metadata["artist"] = naming.Artist is null
+                    ? ""
+                    : NamingService.DedupeArtists(naming.Artist);
                 metadata["album_artist"] = "";
             }
             // yt-dlp --embed-metadata は YouTube categories の "Music" を
@@ -2179,7 +2189,8 @@ public sealed class YtDlpBackend : IDownloadBackend
                 file,
                 config.DownloadDir,
                 Path.GetFileName(file),
-                genreManifest);
+                genreManifest,
+                listDirectory: listDirectory);
             AppLogger.Event(
                 "quarantine.placed",
                 "ジャンル後処理のため音声ファイルを隔離しました。",

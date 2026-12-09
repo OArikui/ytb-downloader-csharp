@@ -41,8 +41,10 @@ public static class NamingService
         @"\b(?:feat(?:uring)?\.?|ft\.?)\s*",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    // feat の括弧は全角（（feat. ○○））でも書かれる。全角開き括弧を
+    // 見落とすと基底に「（」が残り、FormKC 正規化で "( (feat." になる。
     private static readonly Regex ParenthesizedFeatPattern = new(
-        @"\(\s*(?:feat(?:uring)?\.?|ft\.?)\s*([^()]*)\)",
+        @"[(\uFF08]\s*(?:feat(?:uring)?\.?|ft\.?)\s*([^()\uFF08\uFF09]*)[)\uFF09]",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private static readonly Regex RemixPattern = new(
@@ -87,7 +89,8 @@ public static class NamingService
         Match parenthesized = ParenthesizedFeatPattern.Match(text);
         if (parenthesized.Success)
         {
-            string featArtists = Whitespace.Replace(parenthesized.Groups[1].Value, " ").Trim();
+            string featArtists = DedupeArtists(
+                Whitespace.Replace(parenthesized.Groups[1].Value, " ").Trim());
             string track = Whitespace.Replace(
                 text.Remove(parenthesized.Index, parenthesized.Length), " ").Trim();
             return featArtists.Length == 0
@@ -103,11 +106,32 @@ public static class NamingService
         if (!match.Success)
             return (text.Trim(), "");
 
-        string artists = match.Groups[1].Value.Trim().Trim('(', ')').Trim();
-        string baseTrack = text[..match.Index].Trim().TrimEnd('(').Trim();
+        string artists = DedupeArtists(
+            match.Groups[1].Value.Trim().Trim('(', ')', '\uFF08', '\uFF09').Trim());
+        string baseTrack = text[..match.Index].Trim().TrimEnd('(', '\uFF08').Trim();
         return artists.Length == 0
             ? (baseTrack, "")
             : (baseTrack, $"(feat. {artists})");
+    }
+
+    /// <summary>
+    /// アーティスト一覧（カンマ区切り）の重複を、順序を保ったまま
+    /// 完全一致のみで除去する。元メタデータに同じ名前が2回入っていても
+    /// ファイル名と artist タグに繰り返し出さないためのもの。
+    /// </summary>
+    public static string DedupeArtists(string artists)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var result = new List<string>();
+        foreach (string part in (artists ?? "").Split(','))
+        {
+            string name = Whitespace.Replace(part, " ").Trim();
+            if (name.Length == 0)
+                continue;
+            if (seen.Add(name))
+                result.Add(name);
+        }
+        return string.Join(", ", result);
     }
 
     public static (string Track, List<string> Remixes) ExtractRemixes(string text)
@@ -159,7 +183,8 @@ public static class NamingService
 
         string normalizedArtist = Whitespace.Replace(artist!, " ").Trim();
         (normalizedArtist, string artistFeat) = ExtractFeat(normalizedArtist);
-        normalizedArtist = Whitespace.Replace(normalizedArtist, " ").Trim();
+        normalizedArtist = DedupeArtists(
+            Whitespace.Replace(normalizedArtist, " ").Trim());
         (string baseTrack, List<string> remixes) = ExtractRemixes(track!);
         (baseTrack, string feat) = ExtractFeat(baseTrack);
         feat = MergeFeat(feat, artistFeat);
@@ -224,7 +249,7 @@ public static class NamingService
             return first;
         string firstArtists = first["(feat. ".Length..^1];
         string secondArtists = second["(feat. ".Length..^1];
-        return $"(feat. {firstArtists}, {secondArtists})";
+        return $"(feat. {DedupeArtists(firstArtists + ", " + secondArtists)})";
     }
 
     private static string Truncate(string value, int maxLength)
