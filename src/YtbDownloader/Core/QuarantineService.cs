@@ -60,6 +60,12 @@ public sealed class QuarantineManifest
     [JsonPropertyName("genre_status")]
     public string GenreStatus { get; set; } = "not_applicable";
 
+    [JsonPropertyName("genre_source")]
+    public string? GenreSource { get; set; }
+
+    [JsonPropertyName("genre_recording_id")]
+    public string? GenreRecordingId { get; set; }
+
     [JsonPropertyName("audio_stream_sha256")]
     public string? AudioStreamSha256 { get; set; }
 

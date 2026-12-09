@@ -68,6 +68,8 @@ try
         Uploader = "Uploader",
         Artist = "Artist",
         Reasons = ["metadata_missing_track"],
+        GenreSource = "recording",
+        GenreRecordingId = "recording123",
         PlaylistTitle = "Playlist",
         PlaylistId = "playlist123",
     };
@@ -85,6 +87,8 @@ try
         && m.GetProperty("track").ValueKind == JsonValueKind.Null
         && m.GetProperty("artist").GetString() == "Artist"
         && m.GetProperty("reasons")[0].GetString() == "metadata_missing_track"
+        && m.GetProperty("genre_source").GetString() == "recording"
+        && m.GetProperty("genre_recording_id").GetString() == "recording123"
         && m.GetProperty("playlist_id").GetString() == "playlist123");
 
     string manualSource = Path.Combine(downloads, "Manual [manual12345].mp3");
@@ -169,6 +173,187 @@ using JsonDocument genreDoc = JsonDocument.Parse(
 var genres = (List<string>)sortedGenres.Invoke(
     null, new object[] { genreDoc.RootElement, "genres" })!;
 Check("Music genre excluded", genres.SequenceEqual(["J-Pop"]), string.Join(",", genres));
+
+
+// --- v0.10.0 genre decoupling: uploader normalization ---
+Check("normalize EminemMusic",
+    MusicBrainzGenreLookup.NormalizeUploaderArtist("EminemMusic")
+        .SequenceEqual(["Eminem"]));
+Check("normalize YOASOBI",
+    MusicBrainzGenreLookup.NormalizeUploaderArtist("YOASOBI")
+        .SequenceEqual(["YOASOBI"]));
+Check("normalize jawed",
+    MusicBrainzGenreLookup.NormalizeUploaderArtist("jawed")
+        .SequenceEqual(["jawed"]));
+Check("normalize generic only",
+    MusicBrainzGenreLookup.NormalizeUploaderArtist("Official Music").Count == 0);
+Check("normalize split parts",
+    MusicBrainzGenreLookup.NormalizeUploaderArtist("Ayase / YOASOBI")
+        .SequenceEqual(["Ayase", "YOASOBI"]));
+Check("normalize spaced suffixes",
+    MusicBrainzGenreLookup.NormalizeUploaderArtist("Artist Official Channel")
+        .SequenceEqual(["Artist"]));
+Check("normalize vevo tail",
+    MusicBrainzGenreLookup.NormalizeUploaderArtist("EminemVEVO")
+        .SequenceEqual(["Eminem"]));
+Check("normalize caps at two",
+    MusicBrainzGenreLookup.NormalizeUploaderArtist("A One / B Two / C Three").Count == 2);
+Check("normalize empty",
+    MusicBrainzGenreLookup.NormalizeUploaderArtist(" ").Count == 0
+    && MusicBrainzGenreLookup.NormalizeUploaderArtist(null).Count == 0);
+
+// --- v0.10.0 genre decoupling: acceptance gates ---
+var gateReject = MusicBrainzGenreLookup.AcceptCandidate(
+    "Me At The Zoo", ["Kotter548"], 100, "Me at the zoo", "jawed");
+Check("gate rejects nonsense artist",
+    !gateReject.Accepted && gateReject.RejectedGate == "artist");
+var gateAccept = MusicBrainzGenreLookup.AcceptCandidate(
+    "Mockingbird (video)", ["Eminem"], 100,
+    "Eminem - Mockingbird [Official Music Video]", "Eminem");
+Check("gate accepts correct candidate", gateAccept.Accepted);
+var gateScore = MusicBrainzGenreLookup.AcceptCandidate(
+    "Mockingbird", ["Eminem"], 80,
+    "Eminem - Mockingbird [Official Music Video]", "Eminem");
+Check("gate rejects low score",
+    !gateScore.Accepted && gateScore.RejectedGate == "score");
+var gateTitle = MusicBrainzGenreLookup.AcceptCandidate(
+    "Completely Different", ["Eminem"], 100,
+    "Eminem - Mockingbird [Official Music Video]", "Eminem");
+Check("gate rejects unrelated title",
+    !gateTitle.Accepted && gateTitle.RejectedGate == "title");
+var gateJapanese = MusicBrainzGenreLookup.AcceptCandidate(
+    "夜に駆ける", ["YOASOBI"], 100, "YOASOBI - 夜に駆ける (Official Music Video)", "YOASOBI");
+Check("gate accepts japanese title", gateJapanese.Accepted);
+
+// --- v0.10.0 ffprobe genre verification ---
+Check("residual Music when expected empty",
+    GenreTagVerification.IsResidual("Music", null));
+Check("residual category when expected empty",
+    GenreTagVerification.IsResidual("People & Blogs", ""));
+Check("residual mismatch genre",
+    GenreTagVerification.IsResidual("Music", "hip hop"));
+Check("no residual matching genre",
+    !GenreTagVerification.IsResidual("hip hop", "Hip Hop"));
+Check("no residual empty tag",
+    !GenreTagVerification.IsResidual(null, null)
+    && !GenreTagVerification.IsResidual(" ", "hip hop"));
+Check("category name detection",
+    GenreTagVerification.IsCategoryName("Gaming")
+    && !GenreTagVerification.IsCategoryName("hip hop"));
+Check("parse ffprobe genre",
+    GenreTagVerification.ParseFfprobeGenre(
+        """{"format":{"tags":{"genre":"Music"}}}""") == "Music");
+Check("parse ffprobe genre uppercase key",
+    GenreTagVerification.ParseFfprobeGenre(
+        """{"format":{"tags":{"GENRE":"J-Pop"}}}""") == "J-Pop");
+Check("parse ffprobe no tags",
+    GenreTagVerification.ParseFfprobeGenre("""{"format":{}}""") is null);
+
+// --- v0.10.0 downloaded file identification fallback ---
+string resolverRoot = Path.Combine(
+    Path.GetTempPath(), "ytb-requirements-resolver-" + Guid.NewGuid().ToString("N"));
+Directory.CreateDirectory(resolverRoot);
+try
+{
+    DateTime completed = new(2026, 12, 9, 0, 0, 0, DateTimeKind.Utc);
+    string actual = Path.Combine(resolverRoot, "日本語タイトル [mojibake123].mp3");
+    File.WriteAllText(actual, "audio");
+    File.SetLastWriteTimeUtc(actual, completed.AddMinutes(-1));
+    string reported = Path.Combine(resolverRoot, "�^�C�g�� [mojibake123].mp3");
+    var resolved = DownloadedFileResolver.Resolve(
+        resolverRoot, "mojibake123", reported, completed, []);
+    Check("resolver finds mojibake path by video id",
+        resolved.Path == Path.GetFullPath(actual)
+        && resolved.Method == DownloadedFileResolver.MethodVideoIdMtime,
+        resolved.Path ?? "null");
+
+    string exactName = Path.Combine(resolverRoot, "Exact [exact12345].mp3");
+    string otherName = Path.Combine(resolverRoot, "Other [exact12345].mp3");
+    File.WriteAllText(exactName, "audio");
+    File.WriteAllText(otherName, "audio");
+    File.SetLastWriteTimeUtc(exactName, completed.AddHours(-2));
+    File.SetLastWriteTimeUtc(otherName, completed);
+    var filenameFirst = DownloadedFileResolver.Resolve(
+        resolverRoot, "exact12345",
+        Path.Combine(resolverRoot, "Exact [exact12345].mp3"), completed, []);
+    Check("resolver filename match wins over mtime",
+        filenameFirst.Path == Path.GetFullPath(exactName)
+        && filenameFirst.Method == DownloadedFileResolver.MethodFilenameMatch,
+        filenameFirst.Path ?? "null");
+
+    string partialName = Path.Combine(resolverRoot, "Song (Live) [partial123].mp3");
+    string partialOther = Path.Combine(resolverRoot, "Other [partial123].mp3");
+    File.WriteAllText(partialName, "audio");
+    File.WriteAllText(partialOther, "audio");
+    File.SetLastWriteTimeUtc(partialName, completed.AddHours(-2));
+    File.SetLastWriteTimeUtc(partialOther, completed.AddMinutes(-1));
+    var partialNotMatch = DownloadedFileResolver.Resolve(
+        resolverRoot, "partial123",
+        Path.Combine(resolverRoot, "Song [partial123].mp3"), completed, []);
+    Check("resolver partial filename is not a match",
+        partialNotMatch.Path == Path.GetFullPath(partialOther)
+        && partialNotMatch.Method == DownloadedFileResolver.MethodVideoIdMtime,
+        partialNotMatch.Path ?? "null");
+
+    string older = Path.Combine(resolverRoot, "Older [mtime12345].mp3");
+    string newer = Path.Combine(resolverRoot, "Newer [mtime12345].mp3");
+    File.WriteAllText(older, "audio");
+    File.WriteAllText(newer, "audio");
+    File.SetLastWriteTimeUtc(older, completed.AddHours(-1));
+    File.SetLastWriteTimeUtc(newer, completed.AddMinutes(-1));
+    var mtimeFirst = DownloadedFileResolver.Resolve(
+        resolverRoot, "mtime12345",
+        Path.Combine(resolverRoot, "� [mtime12345].mp3"), completed, []);
+    Check("resolver mtime closest wins",
+        mtimeFirst.Path == Path.GetFullPath(newer),
+        mtimeFirst.Path ?? "null");
+
+    string ambigA = Path.Combine(resolverRoot, "A [ambig12345].mp3");
+    string ambigB = Path.Combine(resolverRoot, "B [ambig12345].mp3");
+    File.WriteAllText(ambigA, "audio");
+    File.WriteAllText(ambigB, "audio");
+    File.SetLastWriteTimeUtc(ambigA, completed.AddMinutes(-5));
+    File.SetLastWriteTimeUtc(ambigB, completed.AddMinutes(-5));
+    var ambiguous = DownloadedFileResolver.Resolve(
+        resolverRoot, "ambig12345",
+        Path.Combine(resolverRoot, "� [ambig12345].mp3"), completed, []);
+    Check("resolver ambiguous tie fails",
+        ambiguous.Path is null
+        && ambiguous.FailureReason == DownloadedFileResolver.ReasonFileAmbiguous
+        && ambiguous.AmbiguousCandidates.Count == 2
+        && ambiguous.AmbiguousCandidates.All(candidate =>
+            candidate.LastWriteTimeUtc == completed.AddMinutes(-5)
+            && candidate.DeltaTicks == TimeSpan.FromMinutes(5).Ticks)
+        && ambiguous.AmbiguousCandidates.Select(candidate => candidate.Path)
+            .OrderBy(path => path, StringComparer.Ordinal)
+            .SequenceEqual(
+                new[] { Path.GetFullPath(ambigA), Path.GetFullPath(ambigB) }
+                    .OrderBy(path => path, StringComparer.Ordinal)));
+
+    var claimed = DownloadedFileResolver.Resolve(
+        resolverRoot, "mojibake123", reported, completed, [actual]);
+    Check("resolver excludes claimed file",
+        claimed.Path is null
+        && claimed.FailureReason == DownloadedFileResolver.ReasonFileNotFound);
+
+    string sidecar = Path.Combine(resolverRoot, "Thumb [sidecar123].jpg");
+    File.WriteAllText(sidecar, "image");
+    var sidecarOnly = DownloadedFileResolver.Resolve(
+        resolverRoot, "sidecar123",
+        Path.Combine(resolverRoot, "� [sidecar123].mp3"), completed, []);
+    Check("resolver ignores sidecar files", sidecarOnly.Path is null);
+
+    var notFound = DownloadedFileResolver.Resolve(
+        resolverRoot, "missing9999",
+        Path.Combine(resolverRoot, "� [missing9999].mp3"), completed, []);
+    Check("resolver not found fails",
+        notFound.Path is null
+        && notFound.FailureReason == DownloadedFileResolver.ReasonFileNotFound);
+}
+finally
+{
+    try { Directory.Delete(resolverRoot, recursive: true); } catch { }
+}
 
 // --- v0.8.0 offline pause/resume: network error classification ---
 Check("classifier dns failure",

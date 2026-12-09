@@ -40,8 +40,8 @@ publish 済み exe で `--version` / `--help` / 実ダウンロード / トレ�
 `v*` タグを push すると、GitHub Actions（`.github/workflows/release.yml`）が自動でビルドと同梱を行います。
 
 ```powershell
-git tag v0.9.0
-git push origin v0.9.0
+git tag v0.10.0
+git push origin v0.10.0
 ```
 
 CI の処理内容:
@@ -54,7 +54,7 @@ CI の処理内容:
 6. GitHub Release を作成し、zip・インストーラとチェックサムを添付
 
 - 成果物: `YtbDownloader-vX.Y.Z-win-x64.zip`（ポータブル版）と `YtbDownloader-vX.Y.Z-win-x64-Setup.exe`（インストーラ版）
-- ハイフン付きタグ（例: `v0.9.0-beta.1`）は prerelease として公開
+- ハイフン付きタグ（例: `v0.10.0-beta.1`）は prerelease として公開
 - `yt-dlp` / `ffmpeg` は同梱しません。PATH 上に置くか、`config.toml` の `yt_dlp_location` / `ffmpeg_location` で指定してください
 - zip 内の `start-tray.bat` は同じ階層の `YtbDownloader.exe` を起動します
 
@@ -69,8 +69,8 @@ CI の処理内容:
 
 ```powershell
 # publish 成果物を dist\stage に揃えてから
-ISCC.exe /DAppVersion=0.9.0 installer\YtbDownloader.iss
-# -> dist\YtbDownloader-v0.9.0-win-x64-Setup.exe
+ISCC.exe /DAppVersion=0.10.0 installer\YtbDownloader.iss
+# -> dist\YtbDownloader-v0.10.0-win-x64-Setup.exe
 ```
 
 ## ログ
@@ -147,11 +147,15 @@ audio モードでは、`track` と `artist` のメタデータが両方取得�
 
 ### ジャンル
 
-`genre_lookup = true` の場合、命名が確定した曲について MusicBrainz でジャンルを照合します。
+`genre_lookup = true` の場合、MusicBrainz でジャンルを照合します。命名が確定した曲は
+`track` / `artist` で照合し、確定していない曲（隔離対象）は原タイトルと正規化した
+uploader で照合します。タイトルから曲名・アーティストを推測して命名することはしません。
 取得できた場合だけジャンルタグへ入れ、取得できない場合や照合に失敗した場合は空欄にします。
 `Music` のようなカテゴリ名はジャンルとして入れません。yt-dlp がカテゴリから埋めた
-`Music` も、後処理で明示的に消します。照合条件・結果・理由コード
-（`genre_not_found` / `genre_lookup_failed`）はログへ記録します。
+`Music` も、後処理で明示的に消し、最終ファイルの実タグを ffprobe で検証します。
+残存が見つかった曲は隔離して通常保存先へ置きません。照合条件・結果・理由コード
+（`genre_not_found` / `genre_lookup_failed` / `artist_unknown` / `genre_residual`）は
+ログへ記録し、隔離 manifest にはジャンルの出所と録音IDも記録します。
 
 `quarantine_genre_not_found = true` にすると、ジャンルを取得できなかった曲
 （`genre_not_found` と照合失敗の `genre_lookup_failed` の両方）を
@@ -159,7 +163,8 @@ audio モードでは、`track` と `artist` のメタデータが両方取得�
 ジャンル空欄のまま通常保存先へ入ります。`embed_metadata = false` の場合はタグを
 書かないためジャンル照合自体を行わず、この設定でも隔離しません。
 `genre_lookup = false` の場合も隔離しません。ただし、yt-dlp が埋めた `Music` の
-クリアに失敗した場合は、設定によらず隔離して通常保存先へ残しません。
+クリアに失敗した場合や、ffprobe 検証でカテゴリ名の残存が見つかった場合は、
+設定によらず隔離して通常保存先へ残しません。
 
 ### トレイのキュー
 
