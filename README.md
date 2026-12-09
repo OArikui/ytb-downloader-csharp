@@ -40,8 +40,8 @@ publish 済み exe で `--version` / `--help` / 実ダウンロード / トレ�
 `v*` タグを push すると、GitHub Actions（`.github/workflows/release.yml`）が自動でビルドと同梱を行います。
 
 ```powershell
-git tag v0.10.0
-git push origin v0.10.0
+git tag v0.11.0
+git push origin v0.11.0
 ```
 
 CI の処理内容:
@@ -54,7 +54,7 @@ CI の処理内容:
 6. GitHub Release を作成し、zip・インストーラとチェックサムを添付
 
 - 成果物: `YtbDownloader-vX.Y.Z-win-x64.zip`（ポータブル版）と `YtbDownloader-vX.Y.Z-win-x64-Setup.exe`（インストーラ版）
-- ハイフン付きタグ（例: `v0.10.0-beta.1`）は prerelease として公開
+- ハイフン付きタグ（例: `v0.11.0-beta.1`）は prerelease として公開
 - `yt-dlp` / `ffmpeg` は同梱しません。PATH 上に置くか、`config.toml` の `yt_dlp_location` / `ffmpeg_location` で指定してください
 - zip 内の `start-tray.bat` は同じ階層の `YtbDownloader.exe` を起動します
 
@@ -69,8 +69,8 @@ CI の処理内容:
 
 ```powershell
 # publish 成果物を dist\stage に揃えてから
-ISCC.exe /DAppVersion=0.10.0 installer\YtbDownloader.iss
-# -> dist\YtbDownloader-v0.10.0-win-x64-Setup.exe
+ISCC.exe /DAppVersion=0.11.0 installer\YtbDownloader.iss
+# -> dist\YtbDownloader-v0.11.0-win-x64-Setup.exe
 ```
 
 ## ログ
@@ -125,8 +125,11 @@ audio モードでは、`track` と `artist` のメタデータが両方取得�
 `曲名 (feat. ○○) (○○Remix) - アーティスト` の規則で自動命名し、通常の保存先へ入れます。
 原タイトルや uploader から曲名・アーティストを推測することはありません。
 
-どちらかが欠けた場合は、`download_dir/_needs_review/` へ隔離し、同じ場所に
-`<video_id>.<item_id>.json` 形式の manifest を保存します。manifest には `dl_id`、
+どちらかが欠けた場合は隔離し、同じ場所に
+`<video_id>.<item_id>.json` 形式の manifest を保存します。隔離先は、単曲ダウンロードでは
+`download_dir/_needs_review/`、プレイリスト／アルバムとしてダウンロードした場合は
+そのリストフォルダ内の `_needs_review/` サブフォルダです（手動隔離はトップレベル）。
+manifest には `dl_id`、
 `video_id`、`source_url`、原タイトル、uploader、取得できた `track` / `artist`、
 理由コード（`metadata_missing_track` / `metadata_missing_artist` 等）、現在の相対パス、
 プレイリスト情報、音声ストリームハッシュ（記録設定が有効な場合）を記録します。

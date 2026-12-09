@@ -118,13 +118,43 @@ public static class QuarantineService
     public static string QuarantineDirectory(string downloadDir) =>
         Path.Combine(Path.GetFullPath(downloadDir), DirectoryName);
 
+    /// <summary>
+    /// 隔離先ディレクトリ。プレイリスト／アルバム由来（listDirectory 指定時）は
+    /// そのリストフォルダ内の <c>_needs_review</c>、単曲・手動隔離は
+    /// トップレベルの <c>_needs_review</c>。
+    /// </summary>
+    public static string QuarantineDirectory(string downloadDir, string? listDirectory) =>
+        listDirectory is null
+            ? QuarantineDirectory(downloadDir)
+            : Path.Combine(Path.GetFullPath(listDirectory), DirectoryName);
+
     public static bool IsInQuarantine(string file, string downloadDir)
     {
-        string quarantine = Path.GetFullPath(QuarantineDirectory(downloadDir))
-            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)
-            + Path.DirectorySeparatorChar;
+        string fullDownloadDir = Path.GetFullPath(downloadDir)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
         string fullFile = Path.GetFullPath(file);
-        return fullFile.StartsWith(quarantine, StringComparison.OrdinalIgnoreCase);
+        string relative = Path.GetRelativePath(fullDownloadDir, fullFile);
+        if (relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)
+            || relative == ".."
+            || Path.IsPathRooted(relative))
+        {
+            return false;
+        }
+        // トップレベルだけでなく、リストフォルダ内に入れ子になった
+        // _needs_review（およびその失敗時フォールバック）も隔離先として認識する。
+        string[] segments = relative.Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+        for (int i = 0; i < segments.Length - 1; i++)
+        {
+            if (string.Equals(segments[i], DirectoryName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(
+                    segments[i], DirectoryName + "_failed", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     /// <summary>
@@ -137,13 +167,14 @@ public static class QuarantineService
         string downloadDir,
         string desiredFileName,
         QuarantineManifest manifest,
-        bool rollbackOnManifestFailure = false)
+        bool rollbackOnManifestFailure = false,
+        string? listDirectory = null)
     {
         string source = Path.GetFullPath(file);
         if (!File.Exists(source))
             throw new FileNotFoundException("隔離対象ファイルが見つかりません。", source);
 
-        string quarantineDir = QuarantineDirectory(downloadDir);
+        string quarantineDir = QuarantineDirectory(downloadDir, listDirectory);
         string target;
         try
         {
@@ -160,7 +191,9 @@ public static class QuarantineService
             // directory keeps it quarantined and manifest current_file
             // records the actual location.
             string fallbackDir = Path.Combine(
-                Path.GetFullPath(downloadDir),
+                listDirectory is null
+                    ? Path.GetFullPath(downloadDir)
+                    : Path.GetFullPath(listDirectory),
                 DirectoryName + "_failed");
             try
             {

@@ -45,6 +45,44 @@ Check("reserved filename", NamingService.SanitizeFilename("CON") == "_CON");
 var artistFeat = NamingService.BuildAudioName("t", "u", "Song", "Artist feat. Guest");
 Check("artist feat normalized",
     artistFeat.Filename == "Song (feat. Guest) - Artist", artistFeat.Filename ?? "null");
+
+// --- v0.11.0 feat full-width parentheses / artist deduplication ---
+var fullWidthFeat = NamingService.BuildAudioName(
+    "t", "u", "NEKO GABBER （feat. 星宮とと）", "TEMPLIME, TOTO HOSHIMIYA");
+Check("full-width feat parentheses",
+    fullWidthFeat.Filename == "NEKO GABBER (feat. 星宮とと) - TEMPLIME, TOTO HOSHIMIYA",
+    fullWidthFeat.Filename ?? "null");
+var fullWidthOpenFeat = NamingService.BuildAudioName(
+    "t", "u", "スーパーノヴァ （feat. 音街ウナ)", "r-906, Una Otomachi");
+Check("full-width open feat parenthesis",
+    fullWidthOpenFeat.Filename == "スーパーノヴァ (feat. 音街ウナ) - r-906, Una Otomachi",
+    fullWidthOpenFeat.Filename ?? "null");
+var fullWidthNoCloseFeat = NamingService.BuildAudioName(
+    "t", "u", "密かな晩夏、君の死のあとで （feat. 葛駄夜音", "garakuta kuraku, Kuzuda Yone UTAU");
+Check("full-width feat without close",
+    fullWidthNoCloseFeat.Filename
+        == "密かな晩夏、君の死のあとで (feat. 葛駄夜音) - garakuta kuraku, Kuzuda Yone UTAU",
+    fullWidthNoCloseFeat.Filename ?? "null");
+Check("no double parenthesis from full-width feat",
+    fullWidthFeat.Filename is not null && !fullWidthFeat.Filename.Contains("( (")
+    && fullWidthOpenFeat.Filename is not null && !fullWidthOpenFeat.Filename.Contains("( (")
+    && fullWidthNoCloseFeat.Filename is not null && !fullWidthNoCloseFeat.Filename.Contains("( ("));
+var duplicatedArtists = NamingService.BuildAudioName(
+    "t", "u", "Battle Gear",
+    "BOURYOKUTEKINIKAWAII, Generation Z, gaburyu, nyankobrq, gaburyu, nyankobrq");
+Check("artist list deduplicated in filename",
+    duplicatedArtists.Filename
+        == "Battle Gear - BOURYOKUTEKINIKAWAII, Generation Z, gaburyu, nyankobrq",
+    duplicatedArtists.Filename ?? "null");
+Check("artist list deduplicated in decision",
+    duplicatedArtists.Artist == "BOURYOKUTEKINIKAWAII, Generation Z, gaburyu, nyankobrq",
+    duplicatedArtists.Artist ?? "null");
+Check("dedupe artists exact match only",
+    NamingService.DedupeArtists("Artist, artist, Artist , Other, Other")
+        == "Artist, artist, Other");
+Check("dedupe artists empty parts",
+    NamingService.DedupeArtists(" , Artist, ,") == "Artist"
+    && NamingService.DedupeArtists("") == "");
 string longVideoName = NamingService.BuildVideoName(new string('a', 300), "video123456");
 Check("long video name keeps id",
     longVideoName.Length <= 200 && longVideoName.EndsWith(" [video123456]", StringComparison.Ordinal),
@@ -146,6 +184,58 @@ try
     Check("unique path avoids directory collision",
         QuarantineService.EnsureUniquePath(Path.Combine(collisionDir, "Song.mp3"))
             == Path.Combine(collisionDir, "Song (1).mp3"));
+
+    // --- v0.11.0 playlist quarantine subfolder ---
+    string listDir = Path.Combine(downloads, "Fake Playlist");
+    Directory.CreateDirectory(listDir);
+    string listSource = Path.Combine(listDir, "Original Missing [missing123].mp3");
+    File.WriteAllText(listSource, "audio");
+    var listManifest = new QuarantineManifest
+    {
+        DlId = "dl-list",
+        VideoId = "missing123",
+        Reasons = ["metadata_missing_track"],
+        PlaylistTitle = "Fake Playlist",
+        PlaylistId = "playlist123",
+    };
+    QuarantinePlacement listPlacement = QuarantineService.Place(
+        listSource, downloads, "Original Missing [missing123].mp3",
+        listManifest, listDirectory: listDir);
+    Check("playlist quarantine goes to subfolder",
+        File.Exists(listPlacement.FilePath)
+        && listPlacement.Manifest.CurrentFile
+            == "Fake Playlist/_needs_review/Original Missing [missing123].mp3"
+        && File.Exists(listPlacement.ManifestPath)
+        && Path.GetDirectoryName(listPlacement.ManifestPath)
+            == Path.Combine(listDir, "_needs_review"),
+        listPlacement.Manifest.CurrentFile);
+    Check("nested quarantine recognized",
+        QuarantineService.IsInQuarantine(listPlacement.FilePath, downloads));
+    Check("top-level quarantine recognized",
+        QuarantineService.IsInQuarantine(placement.FilePath, downloads));
+    Check("library file not in quarantine",
+        !QuarantineService.IsInQuarantine(
+            Path.Combine(listDir, "Song - Artist.mp3"), downloads)
+        && !QuarantineService.IsInQuarantine(
+            Path.Combine(downloads, "Song - Artist.mp3"), downloads));
+    Check("outside download dir not in quarantine",
+        !QuarantineService.IsInQuarantine(
+            Path.Combine(root, "elsewhere", "_needs_review", "Song.mp3"), downloads));
+    bool nestedManualRejected = false;
+    try
+    {
+        QuarantineService.PlaceManual(listPlacement.FilePath, downloads, "dl-manual-3");
+    }
+    catch (InvalidOperationException)
+    {
+        nestedManualRejected = true;
+    }
+    Check("manual quarantine rejects nested quarantined file", nestedManualRejected);
+    Check("quarantine directory for list",
+        QuarantineService.QuarantineDirectory(downloads, listDir)
+            == Path.Combine(listDir, "_needs_review")
+        && QuarantineService.QuarantineDirectory(downloads, null)
+            == Path.Combine(downloads, "_needs_review")); 
 }
 finally
 {
