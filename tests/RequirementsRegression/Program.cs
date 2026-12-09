@@ -221,6 +221,66 @@ Check("classifier http no status is network",
 Check("offline exception is invalid operation",
     new OfflineException("x") is InvalidOperationException);
 
+// --- v0.9.0 age restriction: metadata failure recorded, not crashed ---
+var metadataFailureMessage = typeof(YtDlpBackend).GetMethod(
+    "MetadataFailureMessage", BindingFlags.NonPublic | BindingFlags.Static)
+    ?? throw new InvalidOperationException("MetadataFailureMessage not found");
+Check("metadata failure age message",
+    (string)metadataFailureMessage.Invoke(
+        null, new object[] { "ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate." })!
+        == "年齢確認が必要なため動画情報を取得できませんでした。");
+Check("metadata failure generic message",
+    (string)metadataFailureMessage.Invoke(null, new object[] { "ERROR: something else" })!
+        == "動画情報を取得できませんでした。");
+
+var parseExtractionJson = typeof(YtDlpBackend).GetMethod(
+    "ParseExtractionJson", BindingFlags.NonPublic | BindingFlags.Static)
+    ?? throw new InvalidOperationException("ParseExtractionJson not found");
+using (JsonDocument nullDoc = (JsonDocument)parseExtractionJson.Invoke(null, new object[] { "null", "" })!)
+{
+    Check("parse null json root is null", nullDoc.RootElement.ValueKind == JsonValueKind.Null);
+}
+bool parseInvalidThrows = false;
+try
+{
+    parseExtractionJson.Invoke(null, new object[] { "not json", "" });
+}
+catch (TargetInvocationException ex) when (ex.InnerException is InvalidOperationException inner
+    && inner.Message == "動画情報を取得できませんでした。")
+{
+    parseInvalidThrows = true;
+}
+Check("parse invalid json throws clean failure", parseInvalidThrows);
+
+var nonObjectRootFailure = typeof(YtDlpBackend).GetMethod(
+    "NonObjectRootFailure", BindingFlags.NonPublic | BindingFlags.Static)
+    ?? throw new InvalidOperationException("NonObjectRootFailure not found");
+using (JsonDocument nullDoc = JsonDocument.Parse("null"))
+{
+    Exception? dnsFailure = (Exception?)nonObjectRootFailure.Invoke(
+        null,
+        new object[]
+        {
+            nullDoc.RootElement,
+            "ERROR: [youtube] x: Unable to download API page: Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)",
+            "offline",
+        });
+    Check("null json with DNS failure is offline", dnsFailure is OfflineException);
+
+    Exception? ageFailure = (Exception?)nonObjectRootFailure.Invoke(
+        null,
+        new object[]
+        {
+            nullDoc.RootElement,
+            "ERROR: [youtube] x: Sign in to confirm your age. This video may be inappropriate.",
+            "offline",
+        });
+    Check("null json with age restriction is clean failure",
+        ageFailure is InvalidOperationException
+        && ageFailure is not OfflineException
+        && ageFailure.Message == "年齢確認が必要なため動画情報を取得できませんでした。");
+}
+
 // --- v0.8.0 offline pause/resume: queue with fake monitor + fake backend ---
 // 実ネットワークの切断には依存しない。偽モニタでオフライン→オンラインを再現する。
 string queueRoot = Path.Combine(Path.GetTempPath(), "ytb-requirements-queue-" + Guid.NewGuid().ToString("N"));
