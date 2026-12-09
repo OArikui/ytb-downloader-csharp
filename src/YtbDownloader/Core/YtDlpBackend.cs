@@ -120,8 +120,23 @@ public sealed class YtDlpBackend : IDownloadBackend
                 return new DownloadInfo(null, null, null);
             }
 
-            using JsonDocument document = JsonDocument.Parse(result.Stdout);
+            using JsonDocument document = ParseExtractionJson(result.Stdout, result.Stderr);
             JsonElement root = document.RootElement;
+            Exception? rootFailure = NonObjectRootFailure(
+                root,
+                result.Stderr,
+                "ネットワークに接続できません。オフラインのためタイトル取得を中断しました。");
+            if (rootFailure is OfflineException)
+                throw rootFailure;
+            if (rootFailure is not null)
+            {
+                AppLogger.Event(
+                    "metadata.probe.failed",
+                    "キュー表示用のメタデータを取得できませんでした。",
+                    new { exit_code = result.ExitCode },
+                    level: "WARN");
+                return new DownloadInfo(null, null, null);
+            }
             string type = GetString(root, "_type");
             bool isPlaylist = type is "playlist" or "multi_video"
                 || root.TryGetProperty("entries", out _);
@@ -284,9 +299,11 @@ public sealed class YtDlpBackend : IDownloadBackend
         IReadOnlyList<string> extraArgs = FilterExtraArgs(request.ExtraArgs);
 
         (string? playlistItem, string downloadUrl) = ResolvePlaylistItemSelection(request.Url);
-        ExtractionResult extraction = await ExtractWithEventsAsync(
-                downloadUrl, playlistItem, config, extraArgs, request.DlId, ct)
+        ExtractionResult? extraction = await TryExtractAsync(
+                request, downloadUrl, playlistItem, config, extraArgs, ct)
             .ConfigureAwait(false);
+        if (extraction is null)
+            return;
 
         int? playlistTotal = extraction.PlaylistCount
             ?? (playlistItem is null && extraction.Entries.Count > 0
@@ -303,9 +320,11 @@ public sealed class YtDlpBackend : IDownloadBackend
                 "単体動画としてダウンロードします。");
             playlistItem = null;
             downloadUrl = SingleVideoUrl(request.Url);
-            extraction = await ExtractWithEventsAsync(
-                    downloadUrl, null, config, extraArgs, request.DlId, ct)
+            extraction = await TryExtractAsync(
+                    request, downloadUrl, null, config, extraArgs, ct)
                 .ConfigureAwait(false);
+            if (extraction is null)
+                return;
         }
 
         // 情報取得の段階で判明した取得不可項目を記録する。
@@ -322,12 +341,15 @@ public sealed class YtDlpBackend : IDownloadBackend
         {
             if (request.HasFailures)
             {
-                throw new InvalidOperationException(
+                // 取得できた項目がなく失敗だけが記録されている場合は、
+                // 例外を投げず、そのまま失敗ありで終了する。
+                AppLogger.Warn(
                     "プレイリストの項目を取得できませんでした: " +
                     string.Join(
                         " / ",
                         request.Failures.Select(failure =>
                             failure.Reason ?? failure.Url)));
+                return;
             }
 
             AppLogger.Info("すべて取得済みです。");
@@ -1201,6 +1223,80 @@ public sealed class YtDlpBackend : IDownloadBackend
         }
     }
 
+    /// <summary>
+    /// メタデータ取得を試み、失敗したらダウンロード失敗として記録して null を返す。
+    /// 年齢制限などで動画情報が取れない場合も、例外を外へ逃がさず穏当に終了する。
+    /// オフラインによる中断 (OfflineException) とキャンセルはそのまま投げる。
+    /// </summary>
+    private static async Task<ExtractionResult?> TryExtractAsync(
+        DownloadRequest request,
+        string downloadUrl,
+        string? playlistItem,
+        AppConfig config,
+        IReadOnlyList<string> extraArgs,
+        CancellationToken ct)
+    {
+        try
+        {
+            return await ExtractWithEventsAsync(
+                    downloadUrl, playlistItem, config, extraArgs, request.DlId, ct)
+                .ConfigureAwait(false);
+        }
+        catch (OfflineException)
+        {
+            throw;
+        }
+        catch (InvalidOperationException ex)
+        {
+            request.AddFailure(downloadUrl, null, ex.Message);
+            AppLogger.Warn(
+                $"動画情報を取得できなかったため失敗として記録しました: {downloadUrl}: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// yt-dlp の --dump-single-json 出力をパースする。
+    /// 不正な JSON は動画情報の取得失敗として扱う。
+    /// </summary>
+    private static JsonDocument ParseExtractionJson(string stdout, string stderr)
+    {
+        try
+        {
+            return JsonDocument.Parse(stdout);
+        }
+        catch (JsonException)
+        {
+            throw new InvalidOperationException(MetadataFailureMessage(stderr));
+        }
+    }
+
+    /// <summary>
+    /// メタデータ取得失敗の理由文を作る。
+    /// 年齢制限の場合はその旨を明記する。
+    /// </summary>
+    private static string MetadataFailureMessage(string stderr) =>
+        stderr.Contains("Sign in to confirm your age", StringComparison.OrdinalIgnoreCase)
+            ? "年齢確認が必要なため動画情報を取得できませんでした。"
+            : "動画情報を取得できませんでした。";
+
+    /// <summary>
+    /// 抽出JSONのrootがObjectでない場合の失敗を作る。
+    /// null JSONは年齢制限だけでなくDNS失敗でも出力されるため、
+    /// 汎用の取得失敗にする前にstderrのネットワーク分類を確認する。
+    /// </summary>
+    private static Exception? NonObjectRootFailure(
+        JsonElement root,
+        string stderr,
+        string offlineMessage)
+    {
+        if (root.ValueKind == JsonValueKind.Object)
+            return null;
+        if (NetworkErrorClassifier.IsNetworkError(stderr))
+            return new OfflineException(offlineMessage);
+        return new InvalidOperationException(MetadataFailureMessage(stderr));
+    }
+
     private static async Task<ExtractionResult> ExtractAsync(
         string url,
         string? playlistItem,
@@ -1265,11 +1361,22 @@ public sealed class YtDlpBackend : IDownloadBackend
                 throw new OfflineException(
                     "ネットワークに接続できません。オフラインのため動画情報の取得を中断しました。");
             }
-            throw new InvalidOperationException("動画情報を取得できませんでした。");
+            throw new InvalidOperationException(MetadataFailureMessage(result.Stderr));
         }
 
-        using JsonDocument document = JsonDocument.Parse(result.Stdout);
+        using JsonDocument document = ParseExtractionJson(result.Stdout, result.Stderr);
         JsonElement root = document.RootElement;
+        Exception? rootFailure = NonObjectRootFailure(
+            root,
+            result.Stderr,
+            "ネットワークに接続できません。オフラインのため動画情報の取得を中断しました。");
+        if (rootFailure is not null)
+        {
+            // 年齢制限やDNS失敗などで yt-dlp が JSON の null だけを出力した場合。
+            // このまま GetString を呼ぶと System.Text.Json の例外で落ちるため、
+            // ネットワーク起因ならオフライン中断、それ以外は取得失敗として扱う。
+            throw rootFailure;
+        }
         string type = GetString(root, "_type");
         if (type == "channel")
         {
