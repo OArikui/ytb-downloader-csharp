@@ -12,6 +12,8 @@
     <Compile Include="..\..\src\YtbDownloader\Core\QuarantineService.cs" Link="QuarantineService.cs" />
     <Compile Include="..\..\src\YtbDownloader\Cli\CliOptions.cs" Link="CliOptions.cs" />
     <Compile Include="..\..\src\YtbDownloader\Core\MusicBrainzGenreLookup.cs" Link="MusicBrainzGenreLookup.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Core\DownloadedFileResolver.cs" Link="DownloadedFileResolver.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Core\GenreTagVerification.cs" Link="GenreTagVerification.cs" />
     <Compile Include="..\..\src\YtbDownloader\Core\NetworkErrorClassifier.cs" Link="NetworkErrorClassifier.cs" />
     <Compile Include="..\..\src\YtbDownloader\Core\OfflineException.cs" Link="OfflineException.cs" />
     <Compile Include="..\..\src\YtbDownloader\Core\IConnectivityMonitor.cs" Link="IConnectivityMonitor.cs" />
