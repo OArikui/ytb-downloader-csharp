@@ -5,21 +5,20 @@ namespace YtbDownloader.Tray;
 
 public partial class ToastWindow : Window
 {
-    private readonly DispatcherTimer _timer;
-    private readonly double _anchorHeight;
+    private readonly DispatcherTimer? _timer;
 
-    public ToastWindow(
-        string message,
-        double anchorHeight = 0,
-        int dismissAfterMs = 6000)
+    /// <param name="dismissAfterMs">0 の場合は自動で閉じない。</param>
+    public ToastWindow(string message, int dismissAfterMs = 6000)
     {
         InitializeComponent();
-        _anchorHeight = anchorHeight;
         MessageText.Text = message;
-        Loaded += (_, _) => PositionToast();
-        _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(dismissAfterMs) };
-        _timer.Tick += (_, _) => Close();
-        _timer.Start();
+        MouseLeftButtonUp += (_, _) => Close();
+        if (dismissAfterMs > 0)
+        {
+            _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(dismissAfterMs) };
+            _timer.Tick += (_, _) => Close();
+            _timer.Start();
+        }
     }
 
     public void Update(string message)
@@ -27,17 +26,17 @@ public partial class ToastWindow : Window
         if (IsVisible) MessageText.Text = message;
     }
 
-    private void PositionToast()
+    /// <param name="bottomOffset">作業領域の下端から空ける高さ。</param>
+    public void PositionAt(double bottomOffset)
     {
         var work = SystemParameters.WorkArea;
-        UpdateLayout();
         Left = work.Right - ActualWidth - 8;
-        Top = work.Bottom - _anchorHeight - 8 - ActualHeight - 8;
+        Top = Math.Max(work.Top, work.Bottom - bottomOffset - ActualHeight - 8);
     }
 
     protected override void OnClosed(EventArgs e)
     {
-        _timer.Stop();
+        _timer?.Stop();
         base.OnClosed(e);
     }
 }

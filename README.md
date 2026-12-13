@@ -40,8 +40,8 @@ publish 済み exe で `--version` / `--help` / 実ダウンロード / トレ�
 `v*` タグを push すると、GitHub Actions（`.github/workflows/release.yml`）が自動でビルドと同梱を行います。
 
 ```powershell
-git tag v0.11.0
-git push origin v0.11.0
+git tag v0.11.1
+git push origin v0.11.1
 ```
 
 CI の処理内容:
@@ -54,7 +54,7 @@ CI の処理内容:
 6. GitHub Release を作成し、zip・インストーラとチェックサムを添付
 
 - 成果物: `YtbDownloader-vX.Y.Z-win-x64.zip`（ポータブル版）と `YtbDownloader-vX.Y.Z-win-x64-Setup.exe`（インストーラ版）
-- ハイフン付きタグ（例: `v0.11.0-beta.1`）は prerelease として公開
+- ハイフン付きタグ（例: `v0.11.1-beta.1`）は prerelease として公開
 - `yt-dlp` / `ffmpeg` は同梱しません。PATH 上に置くか、`config.toml` の `yt_dlp_location` / `ffmpeg_location` で指定してください
 - zip 内の `start-tray.bat` は同じ階層の `YtbDownloader.exe` を起動します
 
@@ -69,8 +69,8 @@ CI の処理内容:
 
 ```powershell
 # publish 成果物を dist\stage に揃えてから
-ISCC.exe /DAppVersion=0.11.0 installer\YtbDownloader.iss
-# -> dist\YtbDownloader-v0.11.0-win-x64-Setup.exe
+ISCC.exe /DAppVersion=0.11.1 installer\YtbDownloader.iss
+# -> dist\YtbDownloader-v0.11.1-win-x64-Setup.exe
 ```
 
 ## ログ
@@ -216,6 +216,11 @@ yt-dlp へそのまま渡されます。起動時に渡した未知の long opti
 .\YtbDownloader.exe --tray --proxy http://proxy.example:8080
 ```
 
+クリップボードの内容(トレイ左クリック)に yt-dlp オプションが含まれる場合は、内容を表示して確認してから実行します。入力欄からの指定は確認なしで実行します。
+
+`watch?v=...&list=...` のように index のない URL は、その動画1本だけをダウンロードします。プレイリスト全体が必要な場合は、`playlist?list=...` の URL を使うか、トレイ入力で `--yes-playlist` を指定してください。
+
+`config.toml` がない場合は、初回起動時に実行ファイルと同じディレクトリへ自動作成します。
 `config.toml` は実行ファイルと同じディレクトリに置きます。`--config` で明示指定も可能です。
 `yt-dlp` と `ffmpeg` は PATH 上、または `yt_dlp_location` / `ffmpeg_location` で指定します。
 

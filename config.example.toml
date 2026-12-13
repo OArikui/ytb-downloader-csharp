@@ -54,7 +54,7 @@ audio_bitrate = 256
 # 音声のサンプリング周波数（Hz、未指定は元のまま）
 # audio_sample_rate = 48000
 
-# Cookieファイルのパス（将来用）
+# Cookieファイル(Netscape形式)のパス。年齢制限の動画などで使う。空なら使わない
 cookies = ""
 
 # MusicBrainz でジャンルを照合する

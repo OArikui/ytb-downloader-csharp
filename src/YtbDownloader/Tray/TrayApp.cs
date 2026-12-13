@@ -26,6 +26,8 @@ public sealed class TrayApp : IDisposable
     private ControlWindow? _controlWindow;
     private Action<QueueStatus>? _statusHandler;
     private Action<DownloadRequest>? _failureHandler;
+    private Action<DownloadRequest>? _successHandler;
+    private bool _confirming;
     private bool _disposed;
 
     public TrayApp(
@@ -63,19 +65,24 @@ public sealed class TrayApp : IDisposable
         _failureHandler = request =>
             _dispatcher.BeginInvoke(() => ShowFailureToast(request));
         _queue.DownloadFailed += _failureHandler;
+        _successHandler = request =>
+            _dispatcher.BeginInvoke(() => ShowToast(
+                $"{DownloadRequest.DescribeResult(request)}: {DownloadRequest.Describe(request)}"));
+        _queue.DownloadSucceeded += _successHandler;
         _queue.Start();
     }
 
     public DownloadQueue Queue => _queue;
     public AppConfig Config => _config;
 
-    public void EnqueueFromInput(string text, int priority = 0)
+    /// <summary>キューに追加できた場合は true。</summary>
+    public bool EnqueueFromInput(string text, int priority = 0)
     {
         TrayInput input = ParseStackedInput(text);
         if (input.Url is null)
         {
             ShowToast("YouTube URLを入力してください。");
-            return;
+            return false;
         }
 
         var extraArgs = new List<string>(_defaultExtraArgs);
@@ -87,6 +94,7 @@ public sealed class TrayApp : IDisposable
             extraArgs);
         string label = priority > 0 ? "即実行しました" : "スタックしました";
         ShowToast($"{label}: {DownloadRequest.Describe(req)}", req);
+        return true;
     }
 
     /// <summary>
@@ -159,16 +167,43 @@ public sealed class TrayApp : IDisposable
         _controlWindow.RefreshStatus(_queue.Status());
     }
 
-    public void ShowToast(string text, DownloadRequest? req = null)
+    private const int MaxToasts = 5;
+
+    public void ShowToast(string text, DownloadRequest? req = null, bool keepOpen = false)
     {
-        double controlHeight = _controlWindow?.ActualHeight ?? 0;
-        if (controlHeight <= 0)
-            controlHeight = 190;
-        var toast = new ToastWindow(text, controlHeight);
+        while (_toasts.Count >= MaxToasts)
+        {
+            ToastWindow oldest = _toasts[0].Toast;
+            _toasts.RemoveAt(0);
+            oldest.Close();
+        }
+
+        var toast = new ToastWindow(text, keepOpen ? 0 : 6000);
         var entry = (toast, req);
         _toasts.Add(entry);
-        toast.Closed += (_, _) => _toasts.Remove(entry);
+        toast.Closed += (_, _) =>
+        {
+            _toasts.Remove(entry);
+            RestackToasts();
+        };
+        toast.SizeChanged += (_, _) => RestackToasts();
         toast.Show();
+        toast.UpdateLayout();
+        RestackToasts();
+    }
+
+    /// <summary>通知が重ならないように、管理ウィンドウの上へ順に積む。</summary>
+    private void RestackToasts()
+    {
+        double offset = _controlWindow?.ActualHeight ?? 0;
+        if (offset <= 0)
+            offset = 190;
+        offset += 8;
+        foreach ((ToastWindow toast, _) in _toasts)
+        {
+            toast.PositionAt(offset);
+            offset += toast.ActualHeight + 8;
+        }
     }
 
     /// <summary>
@@ -182,7 +217,11 @@ public sealed class TrayApp : IDisposable
             : $"一部失敗({request.FailureCount}件)";
         string text = $"{label}: {DownloadRequest.Describe(request)}";
         AppLogger.Warn(text);
-        ShowToast(text, request);
+        string reason = DownloadRequest.SummarizeReason(
+            request.Failures.FirstOrDefault()?.Reason ?? request.Error);
+        if (reason.Length > 0)
+            text += $"{Environment.NewLine}{reason}";
+        ShowToast($"{text}{Environment.NewLine}(クリックで閉じる)", keepOpen: true);
     }
 
     private static System.Drawing.Icon LoadTrayIcon()
@@ -209,7 +248,67 @@ public sealed class TrayApp : IDisposable
             ShowToast("クリップボードにYouTube URLをコピーしてください。");
             return;
         }
-        EnqueueFromInput(text ?? "");
+        ConfirmAndEnqueue(text ?? "");
+    }
+
+    /// <summary>
+    /// クリップボードの内容は画面に見えていないため、yt-dlp のオプションが
+    /// 含まれる場合は内容を示して確認してから実行する。
+    /// </summary>
+    private void ConfirmAndEnqueue(string text)
+    {
+        TrayInput input = ParseStackedInput(text);
+        if (input.ExtraArgs.Count == 0)
+        {
+            EnqueueFromInput(text);
+            return;
+        }
+        if (_confirming) return;
+
+        string options = string.Join(" ", input.ExtraArgs);
+        // 長すぎると全文を画面で確認できないため、ここからは実行しない。
+        if (options.Length > 500)
+        {
+            ShowToast("オプションが長すぎるため実行しません。入力欄に貼り付けて内容を確認してください。");
+            return;
+        }
+
+        _confirming = true;
+        try
+        {
+            var answer = System.Windows.MessageBox.Show(
+                "コピーした内容に yt-dlp のオプションが含まれています。\n" +
+                "心当たりがない場合は「いいえ」を選んでください。\n\n" +
+                $"URL: {input.Url}\nオプション: {options}\n\n実行しますか?",
+                "YTB Downloader - オプションの確認",
+                System.Windows.MessageBoxButton.YesNo,
+                System.Windows.MessageBoxImage.Warning,
+                System.Windows.MessageBoxResult.No);
+            if (answer == System.Windows.MessageBoxResult.Yes)
+                EnqueueFromInput(text);
+        }
+        finally
+        {
+            _confirming = false;
+        }
+    }
+
+    public void OpenDownloadFolder()
+    {
+        try
+        {
+            Directory.CreateDirectory(_config.DownloadDir);
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = _config.DownloadDir,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn($"保存先を開けませんでした: {ex.Message}");
+            ShowToast("保存先を開けませんでした。");
+        }
     }
 
     /// <summary>実行中項目の進捗・速度を含む表示文字列。</summary>
@@ -273,6 +372,12 @@ public sealed class TrayApp : IDisposable
         {
             _queue.DownloadFailed -= _failureHandler;
             _failureHandler = null;
+        }
+
+        if (_successHandler is not null)
+        {
+            _queue.DownloadSucceeded -= _successHandler;
+            _successHandler = null;
         }
 
         _queue.Stop();

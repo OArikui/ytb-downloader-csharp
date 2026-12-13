@@ -110,7 +110,8 @@ public sealed class YtDlpBackend : IDownloadBackend
             arguments.Add("0.0.0.0");
         }
         arguments.AddRange(FilterInfoArgs(request.ExtraArgs));
-        arguments.Add(request.Url);
+        using CookieCopy cookies = AddCookies(arguments, config, request.ExtraArgs);
+        arguments.Add(PreferSingleVideoUrl(request.Url, request.ExtraArgs));
 
         try
         {
@@ -311,7 +312,14 @@ public sealed class YtDlpBackend : IDownloadBackend
         AppLogger.Info($"IPv4固定: {(config.ForceIpv4 ? "有効" : "無効")}");
         IReadOnlyList<string> extraArgs = FilterExtraArgs(request.ExtraArgs);
 
-        (string? playlistItem, string downloadUrl) = ResolvePlaylistItemSelection(request.Url);
+        string targetUrl = PreferSingleVideoUrl(request.Url, extraArgs);
+        if (targetUrl != request.Url)
+        {
+            AppLogger.Info(
+                "プレイリスト指定(list)は無視し、この動画1本だけをダウンロードします。" +
+                "全体を取得するには --yes-playlist を指定してください。");
+        }
+        (string? playlistItem, string downloadUrl) = ResolvePlaylistItemSelection(targetUrl);
         ExtractionResult? extraction = await TryExtractAsync(
                 request, downloadUrl, playlistItem, config, extraArgs, ct)
             .ConfigureAwait(false);
@@ -484,6 +492,7 @@ public sealed class YtDlpBackend : IDownloadBackend
         }
 
         List<string> arguments;
+        CookieCopy cookies;
         try
         {
             arguments = BuildDownloadArguments(
@@ -493,6 +502,7 @@ public sealed class YtDlpBackend : IDownloadBackend
                 playlistItem,
                 extraArgs,
                 thumbnailWorkDir);
+            cookies = AddCookies(arguments, config, extraArgs);
             arguments.Add(downloadUrl);
         }
         catch
@@ -501,6 +511,7 @@ public sealed class YtDlpBackend : IDownloadBackend
                 CleanupEmbedThumbnails(Array.Empty<string>(), thumbnailWorkDir);
             throw;
         }
+        using CookieCopy cookieScope = cookies;
 
         bool conversionRequested = request.Mode == "video"
             || (request.Mode == "audio" && config.AudioFormat == "mp3");
@@ -1445,6 +1456,7 @@ public sealed class YtDlpBackend : IDownloadBackend
             arguments.Add(playlistItem);
         }
 
+        using CookieCopy cookies = AddCookies(arguments, config, extraArgs);
         arguments.Add(url);
 
         ProcessResult result = await RunProcessAsync(
@@ -3242,24 +3254,116 @@ public sealed class YtDlpBackend : IDownloadBackend
         for (int i = 0; i < extraArgs.Count; i++)
         {
             string token = extraArgs[i];
-            string name = token.TrimStart('-');
-            int equals = name.IndexOf('=');
-            if (equals >= 0)
-                name = name[..equals];
-
-            if (ReservedOptions.Contains(name))
+            if (IsReservedToken(token, out bool valueMayFollow))
             {
-                if (equals < 0 && i + 1 < extraArgs.Count
+                if (valueMayFollow && i + 1 < extraArgs.Count
                     && !extraArgs[i + 1].StartsWith("-", StringComparison.Ordinal))
                 {
                     i++;
                 }
+                AppLogger.Warn($"内部で使用するオプションは指定できないため除外しました: {token}");
                 continue;
             }
 
             result.Add(token);
         }
         return result;
+    }
+
+    /// <summary>
+    /// 内部オプションかどうかを、yt-dlp が受け付ける書き方まで含めて判定する。
+    /// 長いオプションは省略形(--download-arch)、短いオプションは
+    /// 値の連結(-ox)やまとめ書き(-xo)でも指定できる。
+    /// </summary>
+    private static bool IsReservedToken(string token, out bool valueMayFollow)
+    {
+        valueMayFollow = false;
+        if (token.StartsWith("--", StringComparison.Ordinal))
+        {
+            string name = token[2..];
+            int equals = name.IndexOf('=');
+            if (equals >= 0)
+                name = name[..equals];
+            if (name.Length < 2)
+                return false;
+
+            valueMayFollow = equals < 0;
+            return ReservedOptions.Any(reserved =>
+                reserved.StartsWith(name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (token.Length < 2 || token[0] != '-')
+            return false;
+
+        for (int i = 1; i < token.Length; i++)
+        {
+            char c = token[i];
+            // -o(出力), -O(print), -P(paths), -J(dump-single-json)
+            if (c is 'o' or 'O' or 'P' or 'J')
+            {
+                valueMayFollow = i == token.Length - 1 && c != 'J';
+                return true;
+            }
+            // 値を取る短いオプション以降の文字は値なので調べない。
+            if ("fSIrRNaup2t".Contains(c))
+                return false;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// 1本の動画を指す URL に list が付いているだけ(index なし)の場合は、
+    /// プレイリスト／ミックス全体ではなくその1本だけを対象にする。
+    /// 全体が欲しい場合は --yes-playlist を指定する。
+    /// </summary>
+    private static string PreferSingleVideoUrl(string url, IReadOnlyList<string> extraArgs)
+    {
+        if (extraArgs.Contains("--yes-playlist")
+            || !Uri.TryCreate(url, UriKind.Absolute, out Uri? uri)
+            || string.IsNullOrEmpty(VideoIdFromUrl(url)))
+        {
+            return url;
+        }
+
+        List<KeyValuePair<string, string>> query = ParseQueryPairs(uri.Query);
+        bool hasList = query.Any(pair => pair.Key.Equals("list", StringComparison.OrdinalIgnoreCase));
+        bool hasIndex = query.Any(pair => pair.Key.Equals("index", StringComparison.OrdinalIgnoreCase));
+        return hasList && !hasIndex ? SingleVideoUrl(url) : url;
+    }
+
+    /// <summary>
+    /// config の cookies を yt-dlp に渡す。yt-dlp は終了時に cookie ファイルを
+    /// 書き戻すため、並行実行で元ファイルが壊れないよう一時コピーを使う。
+    /// </summary>
+    private static CookieCopy AddCookies(
+        List<string> arguments, AppConfig config, IReadOnlyList<string> extraArgs)
+    {
+        if (string.IsNullOrEmpty(config.Cookies)
+            || extraArgs.Any(arg => arg.StartsWith("--cookies", StringComparison.Ordinal)))
+        {
+            return new CookieCopy(null);
+        }
+        if (!File.Exists(config.Cookies))
+        {
+            AppLogger.Warn("cookies に指定されたファイルが見つからないため、使用しません。");
+            return new CookieCopy(null);
+        }
+
+        string copy = Path.Combine(Path.GetTempPath(), $"ytbdl-cookies-{Guid.NewGuid():N}.txt");
+        File.Copy(config.Cookies, copy);
+        arguments.Add("--cookies");
+        arguments.Add(copy);
+        return new CookieCopy(copy);
+    }
+
+    private sealed class CookieCopy(string? path) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (path is null) return;
+            try { File.Delete(path); }
+            catch (Exception ex) { AppLogger.Warn($"一時 cookie ファイルを削除できませんでした: {ex.GetType().Name}"); }
+        }
     }
 
     private static void Log403Diagnostics(string stderr, AppConfig config)

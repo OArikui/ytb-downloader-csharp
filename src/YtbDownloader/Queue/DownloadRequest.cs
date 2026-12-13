@@ -88,6 +88,28 @@ public sealed class DownloadRequest
     /// <summary>実行中の進捗(percent/speed/ETA)。</summary>
     public DownloadProgress? Progress { get; set; }
 
+    /// <summary>正常終了時の通知に使う結果の見出し。</summary>
+    public static string DescribeResult(DownloadRequest req)
+    {
+        if (req.Skipped) return "取得済みのためスキップ";
+        if (req.NeedsReviewFiles.Count > 0)
+            return $"完了(要確認 {req.NeedsReviewFiles.Count}件: _needs_review)";
+        return req.SavedFiles.Count > 0 ? "完了" : "終了(保存されたファイルなし)";
+    }
+
+    /// <summary>
+    /// 失敗理由を通知向けに1行へ縮める。yt-dlp の出力なら最後の ERROR 行を使う。
+    /// </summary>
+    public static string SummarizeReason(string? reason, int maxLength = 200)
+    {
+        if (string.IsNullOrWhiteSpace(reason)) return "";
+        string[] lines = reason.Split(
+            new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (lines.Length == 0) return "";
+        string line = lines.LastOrDefault(l => l.StartsWith("ERROR:", StringComparison.Ordinal)) ?? lines[0];
+        return line.Length <= maxLength ? line : line[..maxLength] + "…";
+    }
+
     public static string Describe(DownloadRequest req)
     {
         string kindLabel = req.Kind switch

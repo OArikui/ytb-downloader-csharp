@@ -35,6 +35,9 @@ public sealed class DownloadQueue
     /// </summary>
     public event Action<DownloadRequest>? DownloadFailed;
 
+    /// <summary>失敗が1件もなく終了したとき(スキップ・要確認を含む)に発生する。</summary>
+    public event Action<DownloadRequest>? DownloadSucceeded;
+
     public DownloadQueue(
         AppConfig config,
         IDownloadBackend backend,
@@ -314,9 +317,9 @@ public sealed class DownloadQueue
             if (item is null)
             {
                 _newItems.WaitOne(TimeSpan.FromMilliseconds(200));
-                EmitStatus();
                 continue;
             }
+            EmitStatus();
 
             using (AppLogger.BeginDownload(item.DlId))
             {
@@ -383,6 +386,7 @@ public sealed class DownloadQueue
                             item.Done = true;
                             _completed++;
                         }
+                        ReportSuccess(item);
                     }
                     EmitStatus();
                 }
@@ -437,6 +441,21 @@ public sealed class DownloadQueue
         catch (Exception ex)
         {
             AppLogger.Warn($"ダウンロード失敗の通知に失敗しました: {ex.Message}");
+        }
+    }
+
+    private void ReportSuccess(DownloadRequest item)
+    {
+        if (item.HasFailures || item.Error is not null)
+            return;
+
+        try
+        {
+            DownloadSucceeded?.Invoke(item);
+        }
+        catch (Exception ex)
+        {
+            AppLogger.Warn($"ダウンロード完了の通知に失敗しました: {ex.Message}");
         }
     }
 

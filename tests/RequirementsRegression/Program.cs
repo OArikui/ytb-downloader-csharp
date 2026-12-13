@@ -603,6 +603,67 @@ finally
     try { Directory.Delete(queueRoot, recursive: true); } catch { }
 }
 
+// --- 0.11.1 small fixes ---
+var privateStatic = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static;
+var filterExtra = typeof(YtDlpBackend).GetMethod("FilterExtraArgs", privateStatic)!;
+string Filtered(params string[] input) => string.Join(" ",
+    (IReadOnlyList<string>)filterExtra.Invoke(null, [(IReadOnlyList<string>)input])!);
+
+foreach (string[] reservedInput in new string[][]
+{
+    ["-o", "x"], ["-ox"], ["-xo", "x"], ["-P", "dir"], ["-Pdir"], ["-O", "title"],
+    ["--output=x"], ["--download-arch", "a.txt"], ["--paths", "dir"], ["--ffmpeg-loc=x"],
+})
+{
+    string rest = Filtered(reservedInput);
+    Check($"reserved removed: {string.Join(" ", reservedInput)}", rest.Length == 0, rest);
+}
+string allowed = "--exec=calc --proxy http://h:1 -f best --yes-playlist -x --no-download-archive -F";
+Check("run options are kept", Filtered(allowed.Split(' ')) == allowed, Filtered(allowed.Split(' ')));
+
+var preferSingle = typeof(YtDlpBackend).GetMethod("PreferSingleVideoUrl", privateStatic)!;
+string Prefer(string url, params string[] extra) =>
+    (string)preferSingle.Invoke(null, [url, (IReadOnlyList<string>)extra])!;
+Check("watch with list becomes single",
+    !Prefer("https://www.youtube.com/watch?v=abc123&list=RDabc").Contains("list="));
+Check("youtu.be with list becomes single",
+    Prefer("https://youtu.be/abc123?list=PL1") == "https://youtu.be/abc123");
+foreach (string keep in new[]
+{
+    "https://www.youtube.com/playlist?list=PL1",
+    "https://www.youtube.com/watch?v=abc123&list=PL1&index=2",
+    "https://www.youtube.com/watch?v=abc123",
+})
+    Check($"url unchanged: {keep}", Prefer(keep) == keep, Prefer(keep));
+Check("--yes-playlist keeps list",
+    Prefer("https://www.youtube.com/watch?v=abc123&list=PL1", "--yes-playlist").Contains("list=PL1"));
+
+var reasonRequest = new DownloadRequest { Url = "u", Mode = "video" };
+Check("result label: nothing saved", DownloadRequest.DescribeResult(reasonRequest).Contains("保存されたファイルなし"));
+reasonRequest.SavedFiles.Add("a.mp3");
+Check("result label: done", DownloadRequest.DescribeResult(reasonRequest) == "完了");
+reasonRequest.NeedsReviewFiles.Add("a.mp3");
+Check("result label: needs review", DownloadRequest.DescribeResult(reasonRequest).Contains("要確認 1件"));
+reasonRequest.Skipped = true;
+Check("result label: skipped", DownloadRequest.DescribeResult(reasonRequest).Contains("スキップ"));
+Check("reason uses last ERROR line",
+    DownloadRequest.SummarizeReason("failed (code 1)\r\nWARNING: w\nERROR: first\nERROR: last\n") == "ERROR: last");
+Check("reason is truncated", DownloadRequest.SummarizeReason(new string('a', 300)).Length == 201);
+
+var successMonitor = new FakeConnectivityMonitor();
+var successQueue = new DownloadQueue(
+    AppConfig.CreateDefault(Path.GetTempPath()),
+    new FakeOfflineBackend { Monitor = successMonitor, FailDownloadTimes = 0 },
+    successMonitor);
+using (var succeeded = new ManualResetEventSlim())
+{
+    successQueue.DownloadSucceeded += _ => succeeded.Set();
+    successQueue.Start();
+    successQueue.Enqueue("https://youtu.be/fake12345", "video");
+    Check("success event raised", succeeded.Wait(TimeSpan.FromSeconds(10)));
+    successQueue.Stop();
+}
+
 Console.WriteLine(fail == 0 ? "ALL PASS" : $"{fail} FAILED");
 return fail == 0 ? 0 : 1;
 

@@ -14,7 +14,16 @@ public partial class ControlWindow : Window
     {
         _app = app;
         InitializeComponent();
+        // 右下への配置は最初の1回だけ。以降は利用者が動かした位置を保ち、
+        // 高さが変わったときは下端の位置を揃える。
         Loaded += (_, _) => PositionNearBottomRight();
+        SizeChanged += (_, e) =>
+        {
+            if (!e.HeightChanged || e.PreviousSize.Height <= 0) return;
+            Top = Math.Max(
+                SystemParameters.WorkArea.Top,
+                Top - (e.NewSize.Height - e.PreviousSize.Height));
+        };
     }
 
     public void RefreshStatus(QueueStatus status)
@@ -45,7 +54,7 @@ public partial class ControlWindow : Window
             QueueList.ItemsSource = items;
         }
 
-        PositionNearBottomRight();
+        PauseButton.Content = status.Paused ? "Resume/再開" : "Pause/一時停止";
     }
 
     private void PositionNearBottomRight()
@@ -62,11 +71,35 @@ public partial class ControlWindow : Window
         Close();
     }
 
-    private void StackButton_Click(object sender, RoutedEventArgs e) => _app.EnqueueFromInput(InputBox.Text, 0);
-    private void RunNowButton_Click(object sender, RoutedEventArgs e) => _app.EnqueueFromInput(InputBox.Text, 1);
+    private void StackButton_Click(object sender, RoutedEventArgs e) => Submit(0);
+    private void RunNowButton_Click(object sender, RoutedEventArgs e) => Submit(1);
+    private void FolderButton_Click(object sender, RoutedEventArgs e) => _app.OpenDownloadFolder();
+
+    private void PauseButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (_app.Queue.Status().Paused) _app.Queue.Resume();
+        else _app.Queue.Pause();
+    }
+
+    private void Submit(int priority)
+    {
+        if (_app.EnqueueFromInput(InputBox.Text, priority))
+            InputBox.Clear();
+    }
     private void ClearButton_Click(object sender, RoutedEventArgs e) => _app.ClearQueue();
     private void QuitButton_Click(object sender, RoutedEventArgs e)
     {
+        QueueStatus status = _app.Queue.Status();
+        if ((status.Running is not null || status.Queued.Count > 0)
+            && System.Windows.MessageBox.Show(
+                "実行中または待機中の項目があります。終了するとキューは失われます。\n終了しますか?",
+                "YTB Downloader",
+                System.Windows.MessageBoxButton.YesNo,
+                System.Windows.MessageBoxImage.Warning,
+                System.Windows.MessageBoxResult.No) != System.Windows.MessageBoxResult.Yes)
+        {
+            return;
+        }
         _app.Dispose();
         System.Windows.Application.Current.Shutdown();
     }
@@ -75,7 +108,7 @@ public partial class ControlWindow : Window
     {
         if (e.Key == Key.Enter)
         {
-            _app.EnqueueFromInput(InputBox.Text, 0);
+            Submit(0);
             e.Handled = true;
         }
     }

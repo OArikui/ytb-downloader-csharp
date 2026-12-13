@@ -1,4 +1,6 @@
 using System.IO;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using YtbDownloader.Cli;
 using YtbDownloader.Config;
@@ -14,6 +16,8 @@ internal static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        // トレイ起動はコンソールがないため、起動エラーはダイアログで知らせる。
+        bool showDialogOnError = false;
         try
         {
             CliOptions options = CliOptions.Parse(args);
@@ -27,15 +31,23 @@ internal static class Program
                 Console.WriteLine($"YTB downloader {VersionInfo.AppVersion}");
                 return 0;
             }
+            showDialogOnError = string.IsNullOrWhiteSpace(options.Url)
+                && options.LinkListPath is null
+                && options.QuarantinePath is null;
             if (options.Error is not null)
             {
                 Console.Error.WriteLine(options.Error);
+                if (showDialogOnError)
+                    ShowStartupMessage(options.Error);
                 WaitForKeyPressIfConsoleAvailable();
                 return 2;
             }
 
             string appDir = AppContext.BaseDirectory;
             string configPath = options.ConfigPath ?? Path.Combine(appDir, "config.toml");
+            // --config で明示されたパスは自動作成しない(指定ミスを隠さないため)。
+            bool configCreated = options.ConfigPath is null
+                && DefaultConfig.WriteIfMissing(configPath);
             AppConfig config = ConfigLoader.Load(configPath, appDir);
             LoggingSetup.Configure(config.LogDir);
             bool isTray = string.IsNullOrWhiteSpace(options.Url)
@@ -44,6 +56,8 @@ internal static class Program
             AppLogger.Info(
                 $"YTB downloader v{VersionInfo.AppVersion} started." +
                 (isTray ? " tray" : ""));
+            if (configCreated)
+                AppLogger.Info($"設定ファイルを作成しました: {configPath}");
 
             if (isTray)
             {
@@ -52,6 +66,19 @@ internal static class Program
                     AppLogger.Error("URLまたは --linklist を指定してください。");
                     return 2;
                 }
+
+                // 同じ設定ファイルでの多重起動を防ぐ(キューや記録の競合を避ける)。
+                string configKey = Convert.ToHexString(SHA256.HashData(
+                    Encoding.UTF8.GetBytes(Path.GetFullPath(configPath).ToUpperInvariant())));
+                using var instanceMutex = new Mutex(
+                    false, $"Local\\YtbDownloader.Tray.{configKey}", out bool firstInstance);
+                if (!firstInstance)
+                {
+                    ShowStartupMessage("YTB Downloader はすでに起動しています。タスクトレイを確認してください。");
+                    return 0;
+                }
+                // インストーラが起動中を検出するための固定名(installer の AppMutex)。
+                using var runningMutex = new Mutex(false, "YtbDownloaderTrayRunning");
 
                 var backend = new YtDlpBackend();
                 var queue = new DownloadQueue(config, backend);
@@ -217,7 +244,12 @@ internal static class Program
         }
         catch (Exception ex)
         {
+            // 設定読込より前の失敗はログ先が未定のため、既定の場所に残す。
+            if (AppLogger.LogFile is null)
+                AppLogger.Initialize(Path.Combine(AppContext.BaseDirectory, "logs"));
             AppLogger.Exception("処理中にエラーが発生しました。", ex);
+            if (showDialogOnError)
+                ShowStartupMessage(ex.Message);
             WaitForKeyPressIfConsoleAvailable();
             return 1;
         }
@@ -238,6 +270,13 @@ internal static class Program
         Console.Error.WriteLine(message);
         return 1;
     }
+
+    private static void ShowStartupMessage(string message) =>
+        System.Windows.MessageBox.Show(
+            message,
+            "YTB Downloader",
+            System.Windows.MessageBoxButton.OK,
+            System.Windows.MessageBoxImage.Warning);
 
     private static void WaitForKeyPressIfConsoleAvailable()
     {
