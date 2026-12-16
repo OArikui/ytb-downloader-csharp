@@ -26,6 +26,24 @@ public sealed record AppConfig
     public bool OfflinePause { get; init; } = true;
     public int ConnectivityCheckIntervalSeconds { get; init; } = 10;
 
+    // yt-dlp の頻度制限（-t sleep プリセット準拠）。0 でその項目だけ無効。
+    public double SleepRequestsSeconds { get; init; } = 0.75;
+    public double SleepIntervalSeconds { get; init; } = 10;
+    public double MaxSleepIntervalSeconds { get; init; } = 20;
+    public double SleepSubtitlesSeconds { get; init; } = 5;
+
+    // YouTube の bot 判定検出後、キューを止めて冷却する時間（分）。
+    // 0 の場合は自動再開せず、手動再開（Resume）まで止まる。
+    public double BotCooldownMinutes { get; init; } = 60;
+
+    // portable 配置（config.toml の [portable] セクション）。
+    // deno / bgutil provider / yt-dlp plugin をアプリ配下に置き、
+    // %APPDATA%・%USERPROFILE%・PATH に触らずに yt-dlp へ渡すためのパス。
+    // 未設定（null）の項目は yt-dlp へ渡さない（従来動作）。
+    public string? PortableDenoPath { get; init; }
+    public string? PortableBgutilServerHome { get; init; }
+    public string? PortablePluginDir { get; init; }
+
     public static AppConfig CreateDefault(string appDir) => new()
     {
         DownloadDir = Path.GetFullPath(Path.Combine(appDir, "downloads")),

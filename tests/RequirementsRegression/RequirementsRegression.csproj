@@ -16,6 +16,7 @@
     <Compile Include="..\..\src\YtbDownloader\Core\GenreTagVerification.cs" Link="GenreTagVerification.cs" />
     <Compile Include="..\..\src\YtbDownloader\Core\NetworkErrorClassifier.cs" Link="NetworkErrorClassifier.cs" />
     <Compile Include="..\..\src\YtbDownloader\Core\OfflineException.cs" Link="OfflineException.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Core\BotCheckException.cs" Link="BotCheckException.cs" />
     <Compile Include="..\..\src\YtbDownloader\Core\IConnectivityMonitor.cs" Link="IConnectivityMonitor.cs" />
     <Compile Include="..\..\src\YtbDownloader\Core\IDownloadBackend.cs" Link="IDownloadBackend.cs" />
     <Compile Include="..\..\src\YtbDownloader\Core\YtDlpBackend.cs" Link="YtDlpBackend.cs" />

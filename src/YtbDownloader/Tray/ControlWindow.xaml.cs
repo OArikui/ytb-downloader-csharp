@@ -35,7 +35,11 @@ public partial class ControlWindow : Window
             ? $"実行中 ({status.CompletedCount}/{total}完了, 待ち {status.Queued.Count}): " +
               TrayApp.DescribeRunning(status.Running)
             : $"待機中 (待ち {status.Queued.Count}件, 完了 {status.CompletedCount}件)";
-        StatusText.Text = status.IsOffline
+        StatusText.Text = status.IsBotPaused
+            ? progress + (status.BotResumeAtUtc is DateTime resumeAt
+                ? $" [bot判定・冷却中 {resumeAt.ToLocalTime():HH:mm}まで]"
+                : " [bot判定・停止中]")
+            : status.IsOffline
             ? progress + " [オフライン]"
             : status.Paused ? progress + " [一時停止]" : progress;
 

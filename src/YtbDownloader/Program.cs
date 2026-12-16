@@ -193,6 +193,13 @@ internal static class Program
                             $"リンクリストの処理を中断します（残りは未処理です）: {url}");
                         return FailOffline();
                     }
+                    catch (BotCheckException)
+                    {
+                        // bot 判定: 残りの項目を叩き続けず、その場で中断してエラー終了する。
+                        AppLogger.Warn(
+                            $"リンクリストの処理を中断します（残りは未処理です）: {url}");
+                        return FailBotCheck();
+                    }
                     catch (Exception ex)
                     {
                         failed++;
@@ -229,6 +236,10 @@ internal static class Program
             catch (OfflineException)
             {
                 return FailOffline();
+            }
+            catch (BotCheckException)
+            {
+                return FailBotCheck();
             }
             if (singleRequest.HasFailures)
             {
@@ -277,6 +288,19 @@ internal static class Program
             "YTB Downloader",
             System.Windows.MessageBoxButton.OK,
             System.Windows.MessageBoxImage.Warning);
+
+    /// <summary>
+    /// bot 判定中断の共通終了処理。CLI は冷却を待たず、ログと標準エラーに
+    /// 出して終了コード 1 で終える（オフライン中断と同じ区分）。
+    /// </summary>
+    private static int FailBotCheck()
+    {
+        const string message =
+            "YouTube の bot 判定のため中断しました。時間を置いてから再度実行してください。";
+        AppLogger.Error(message);
+        Console.Error.WriteLine(message);
+        return 1;
+    }
 
     private static void WaitForKeyPressIfConsoleAvailable()
     {
