@@ -16,9 +16,18 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-# Invoke-WebRequest's progress bar is pure overhead (and very slow) when
-# stdout is redirected, as under MSBuild Exec on CI.
-$ProgressPreference = "SilentlyContinue"
+# Do not depend on module autoloading (PSModulePath): CI run 49710363213
+# failed because Get-FileHash (Microsoft.PowerShell.Utility) was not
+# recognized in the powershell.exe environment MSBuild Exec spawned,
+# even though the download itself succeeded. Hashing, downloading and
+# zip extraction therefore use .NET / tar.exe directly below instead of
+# Get-FileHash, Invoke-WebRequest and Expand-Archive
+# (Microsoft.PowerShell.Archive, same autoload risk, never reached).
+# The remaining cmdlets are Management/Utility basics; import those two
+# modules explicitly so the script also works when module autoloading
+# is disabled in the host environment.
+Import-Module Microsoft.PowerShell.Management -ErrorAction Stop
+Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop
 # Windows PowerShell 5.1 on older .NET Framework defaults can exclude
 # TLS 1.2, which GitHub requires. Opt in explicitly; keep whatever the
 # OS default already allows.
@@ -57,6 +66,22 @@ function Write-Phase {
     Write-Output "== stage-portable: $Name =="
 }
 
+# SHA-256 via .NET directly; see the PSModulePath note at the top.
+# certutil would also work but its localized, multi-line output has to
+# be parsed, which is exactly the kind of fragility this avoids.
+function Get-Sha256Hex {
+    param([string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $bytes = $sha.ComputeHash($stream)
+    } finally {
+        $stream.Dispose()
+        $sha.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes)).Replace("-", "").ToLowerInvariant()
+}
+
 function Get-PinnedFile {
     param([string]$Url, [string]$Sha256, [string]$Destination)
     # Retry transient network failures (CI egress, release-asset CDN);
@@ -69,8 +94,14 @@ function Get-PinnedFile {
             if (Test-Path -LiteralPath $Destination) {
                 Remove-Item -LiteralPath $Destination -Force
             }
-            Invoke-WebRequest -Uri $Url -OutFile $Destination -UseBasicParsing
-            $actual = (Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash.ToLowerInvariant()
+            $client = New-Object System.Net.WebClient
+            try {
+                $client.Headers.Add("User-Agent", "ytb-downloader stage-portable")
+                $client.DownloadFile($Url, $Destination)
+            } finally {
+                $client.Dispose()
+            }
+            $actual = Get-Sha256Hex $Destination
             if ($actual -ne $Sha256) {
                 throw "SHA-256 mismatch for $Url`n  expected: $Sha256`n  actual:   $actual"
             }
@@ -79,7 +110,7 @@ function Get-PinnedFile {
         } catch {
             Write-Output "download attempt $i failed: $($_.Exception.Message)"
             if ($i -eq $attempts) { throw }
-            Start-Sleep -Seconds (5 * $i)
+            [System.Threading.Thread]::Sleep(5000 * $i)
         }
     }
 }
@@ -146,7 +177,7 @@ try {
     Write-Phase "deno $DenoVersion"
     $denoZip = Join-Path $WorkDir "deno.zip"
     Get-PinnedFile $DenoZipUrl $DenoZipSha256 $denoZip
-    Expand-Archive -LiteralPath $denoZip -DestinationPath $WorkDir -Force
+    Invoke-Native "tar.exe" @("-xf", $denoZip, "-C", $WorkDir) "tar extraction of deno zip"
     $denoExe = Join-Path $WorkDir "deno.exe"
     if (-not (Test-Path -LiteralPath $denoExe)) { throw "deno.exe not found after extracting $denoZip" }
     Copy-Item -LiteralPath $denoExe -Destination (Join-Path $StagePortableDir "deno.exe")
@@ -194,7 +225,7 @@ try {
             } catch {
                 Write-Output "deno install attempt $i failed: $($_.Exception.Message)"
                 if ($i -eq 2) { throw }
-                Start-Sleep -Seconds 10
+                [System.Threading.Thread]::Sleep(10000)
             }
         }
     }
