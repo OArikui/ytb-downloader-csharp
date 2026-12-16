@@ -5,4 +5,6 @@ public sealed record QueueStatus(
     IReadOnlyList<DownloadRequest> Queued,
     bool Paused,
     int CompletedCount = 0,
-    bool IsOffline = false);
+    bool IsOffline = false,
+    bool IsBotPaused = false,
+    DateTime? BotResumeAtUtc = null);

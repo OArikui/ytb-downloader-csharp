@@ -57,6 +57,42 @@ public static class ConfigLoader
         if (connectivityCheckIntervalSeconds < 1)
             throw new InvalidOperationException("connectivity_check_interval_seconds は 1 以上の整数で指定してください。");
 
+        // 頻度制限の既定値は yt-dlp の -t sleep プリセット
+        // (--sleep-subtitles 5 --sleep-requests 0.75
+        //  --sleep-interval 10 --max-sleep-interval 20) に合わせる。
+        double sleepRequestsSeconds = GetDouble(table, "sleep_requests_seconds", 0.75);
+        double sleepIntervalSeconds = GetDouble(table, "sleep_interval_seconds", 10);
+        double maxSleepIntervalSeconds = GetDouble(table, "max_sleep_interval_seconds", 20);
+        double sleepSubtitlesSeconds = GetDouble(table, "sleep_subtitles_seconds", 5);
+        foreach ((string key, double value) in new[]
+        {
+            ("sleep_requests_seconds", sleepRequestsSeconds),
+            ("sleep_interval_seconds", sleepIntervalSeconds),
+            ("max_sleep_interval_seconds", maxSleepIntervalSeconds),
+            ("sleep_subtitles_seconds", sleepSubtitlesSeconds),
+        })
+        {
+            if (value < 0 || double.IsNaN(value) || double.IsInfinity(value))
+                throw new InvalidOperationException($"{key} は 0 以上の数値で指定してください（0 で無効）。");
+        }
+        // --max-sleep-interval は --sleep-interval と併用した場合のみ有効なため、
+        // 単独指定や下限より小さい上限は yt-dlp 側でエラーになる前に弾く。
+        if (maxSleepIntervalSeconds > 0
+            && (sleepIntervalSeconds <= 0 || maxSleepIntervalSeconds < sleepIntervalSeconds))
+        {
+            throw new InvalidOperationException(
+                "max_sleep_interval_seconds は sleep_interval_seconds 以上で指定してください" +
+                "（sleep_interval_seconds が 0 の場合は max_sleep_interval_seconds も 0 にしてください）。");
+        }
+
+        double botCooldownMinutes = GetDouble(table, "bot_cooldown_minutes", 60);
+        if (botCooldownMinutes < 0 || double.IsNaN(botCooldownMinutes)
+            || double.IsInfinity(botCooldownMinutes))
+        {
+            throw new InvalidOperationException(
+                "bot_cooldown_minutes は 0 以上の数値で指定してください（0 で自動再開しない）。");
+        }
+
         int? audioBitDepth = GetOptionalInt(table, "audio_bit_depth");
         if (audioBitDepth is not null && audioBitDepth is not (16 or 24 or 32))
             throw new InvalidOperationException("audio_bit_depth は 16、24、32 のいずれかで指定してください。");
@@ -69,6 +105,23 @@ public static class ConfigLoader
         string? cookies = string.IsNullOrEmpty(cookiesValue)
             ? null
             : ResolvePath(cookiesValue, baseDir);
+
+        // [portable] セクション（deno / bgutil / plugin の portable 配置）。
+        // セクション自体が無い既存 config では全て null（従来動作）。
+        // 相対パスは cookies と同じく config.toml のあるフォルダ基準。
+        string? portableDenoPath = null;
+        string? portableBgutilServerHome = null;
+        string? portablePluginDir = null;
+        if (GetValue(table, "portable") is { } portableValue)
+        {
+            if (portableValue is not TomlTable portable)
+                throw new InvalidOperationException(
+                    "portable は [portable] セクションで指定してください。");
+            portableDenoPath = GetOptionalPath(portable, "deno_path", baseDir);
+            portableBgutilServerHome =
+                GetOptionalPath(portable, "bgutil_server_home", baseDir);
+            portablePluginDir = GetOptionalPath(portable, "plugin_dir", baseDir);
+        }
 
         string ytDlpLocation = GetString(table, "yt_dlp_location", "yt-dlp");
         if (ytDlpLocation.Contains('\\') || ytDlpLocation.Contains('/') || Path.IsPathRooted(ytDlpLocation))
@@ -97,6 +150,14 @@ public static class ConfigLoader
             RecordAudioHash = GetBool(table, "record_audio_hash", true),
             OfflinePause = GetBool(table, "offline_pause", true),
             ConnectivityCheckIntervalSeconds = connectivityCheckIntervalSeconds,
+            SleepRequestsSeconds = sleepRequestsSeconds,
+            SleepIntervalSeconds = sleepIntervalSeconds,
+            MaxSleepIntervalSeconds = maxSleepIntervalSeconds,
+            SleepSubtitlesSeconds = sleepSubtitlesSeconds,
+            BotCooldownMinutes = botCooldownMinutes,
+            PortableDenoPath = portableDenoPath,
+            PortableBgutilServerHome = portableBgutilServerHome,
+            PortablePluginDir = portablePluginDir,
         };
     }
 
@@ -134,6 +195,12 @@ public static class ConfigLoader
         return value;
     }
 
+    private static string? GetOptionalPath(TomlTable table, string key, string baseDir)
+    {
+        string value = GetString(table, key, "");
+        return string.IsNullOrWhiteSpace(value) ? null : ResolvePath(value, baseDir);
+    }
+
     private static object? GetValue(TomlTable table, string key) =>
         table.TryGetValue(key, out object? value) ? value : null;
 
@@ -163,6 +230,22 @@ public static class ConfigLoader
         if (value is null)
             return defaultValue;
         return ConvertToInt(value, key);
+    }
+
+    private static double GetDouble(TomlTable table, string key, double defaultValue)
+    {
+        object? value = GetValue(table, key);
+        if (value is null)
+            return defaultValue;
+        if (value is bool)
+            throw new InvalidOperationException($"{key} は数値で指定してください。");
+        if (value is double d)
+            return d;
+        if (value is long l)
+            return l;
+        if (value is int i)
+            return i;
+        throw new InvalidOperationException($"{key} は数値で指定してください。");
     }
 
     private static int? GetOptionalInt(TomlTable table, string key)

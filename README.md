@@ -40,8 +40,8 @@ publish 済み exe で `--version` / `--help` / 実ダウンロード / トレ�
 `v*` タグを push すると、GitHub Actions（`.github/workflows/release.yml`）が自動でビルドと同梱を行います。
 
 ```powershell
-git tag v0.11.1
-git push origin v0.11.1
+git tag v0.12.0
+git push origin v0.12.0
 ```
 
 CI の処理内容:
@@ -49,12 +49,14 @@ CI の処理内容:
 1. タグからバージョンを取得し、`VersionInfo.cs` の `AppVersion` と exe のバージョンに反映
 2. `win-x64` / self-contained / single-file で publish
 3. `YtbDownloader.exe`、`start-tray.bat`、`config.example.toml`、`README.md` を zip に同梱
-4. Inno Setup でインストーラ（`installer/YtbDownloader.iss`）をビルド
-5. zip とインストーラ両方の SHA-256 チェックサムを生成
-6. GitHub Release を作成し、zip・インストーラとチェックサムを添付
+4. publish 時に CI 上でのみ `scripts/stage-portable.ps1` が走り、deno / bgutil 一式を取得・構築（バージョンと SHA-256 を固定。csproj の `StagePortableBundleOnCI` ターゲット）
+5. Inno Setup でインストーラ（`installer/YtbDownloader.iss`）をビルドし、deno / bgutil 一式を同梱
+6. zip とインストーラ両方の SHA-256 チェックサムを生成
+7. GitHub Release を作成し、zip・インストーラとチェックサムを添付（本文は自動生成。手書きノートは `docs/release-notes-vX.Y.Z.md` に置く）
 
 - 成果物: `YtbDownloader-vX.Y.Z-win-x64.zip`（ポータブル版）と `YtbDownloader-vX.Y.Z-win-x64-Setup.exe`（インストーラ版）
-- ハイフン付きタグ（例: `v0.11.1-beta.1`）は prerelease として公開
+- ハイフン付きタグ（例: `v0.12.0-beta.1`）は prerelease として公開
+- インストーラ版には deno v2.9.9 と bgutil-ytdlp-pot-provider 2.0.2（PO token 用）が同梱され、インストール先配下（`deno.exe`、`plugins\`、`bgutil-ytdlp-pot-provider\server\`）へ配置されます。zip 版は軽量版として同梱しません（deno だけで 101MB あるため）。zip 版で使う場合は `scripts/stage-portable.ps1` で取得して手で配置してください
 - `yt-dlp` / `ffmpeg` は同梱しません。PATH 上に置くか、`config.toml` の `yt_dlp_location` / `ffmpeg_location` で指定してください
 - zip 内の `start-tray.bat` は同じ階層の `YtbDownloader.exe` を起動します
 
@@ -62,15 +64,16 @@ CI の処理内容:
 
 - インストール先は `%LOCALAPPDATA%\Programs\YtbDownloader`（ユーザー単位、管理者権限不要）。`config.toml` が exe と同じ場所にあり書き込みできる必要があるため、Program Files には入れません
 - スタートメニューに `--tray` 付きショートカットを作成します。デスクトップショートカットと Windows 起動時の自動起動（HKCU の Run 登録）は、インストール時のオプション（既定オフ）です
-- 初回インストール時のみ `config.example.toml` から `config.toml` を作成します。アップグレードで既存の `config.toml` は上書きされず、アンインストール時にも残ります
+- 初回インストール時のみ `config.example.toml` から `config.toml` を作成し、末尾に同梱一式を指す `[portable]` セクションを追記します。アップグレードで既存の `config.toml` は上書き・自動編集されず、アンインストール時にも残ります。既存 config で同梱一式を使う場合は、`[portable]` セクションを手で追記してください（書式は `config.example.toml` のコメント参照）
 - インストーラは未署名のため、初回実行時に Windows SmartScreen の警告が出る場合があります
 
 ローカルでインストーラだけビルドする場合（Inno Setup 6 が必要）:
 
 ```powershell
-# publish 成果物を dist\stage に揃えてから
-ISCC.exe /DAppVersion=0.11.1 installer\YtbDownloader.iss
-# -> dist\YtbDownloader-v0.11.1-win-x64-Setup.exe
+# publish 成果物を dist\stage に揃え、deno / bgutil 一式を dist\stage-portable に取得してから
+powershell -ExecutionPolicy Bypass -File .\scripts\stage-portable.ps1
+ISCC.exe /DAppVersion=0.12.0 installer\YtbDownloader.iss
+# -> dist\YtbDownloader-v0.12.0-win-x64-Setup.exe
 ```
 
 ## ログ
@@ -205,6 +208,24 @@ uploader で照合します。タイトルから曲名・アーティストを�
   ログと標準エラーに出します。リンクリストの場合は残りの項目を処理しません。
   終了コードは他のダウンロード失敗と同じ 1 です（2 は引数・設定エラー用）。
 
+### 頻度制限（sleep）と bot 判定時の停止
+
+- yt-dlp の全呼び出しに頻度制限を渡します。既定値は yt-dlp の `-t sleep` プリセットと
+  同じで、`sleep_requests_seconds = 0.75`（抽出リクエスト間隔）、
+  `sleep_interval_seconds = 10` / `max_sleep_interval_seconds = 20`
+  （各ダウンロード前のランダムな待機範囲）、`sleep_subtitles_seconds = 5` です。
+  `0` でその項目だけ無効になります。トレイ入力等で sleep 系オプション
+  （`-t sleep` 含む）を明示指定した場合はそちらが優先されます。
+- YouTube の bot 判定（`Sign in to confirm you're not a bot`）を stderr で検出すると、
+  実行中の yt-dlp をその場で停止します。プレイリスト途中の場合は取得済み分だけを
+  保存し、残りは次回実行時に archive により取得済み分がスキップされます。
+  トレイのキューは `bot_cooldown_minutes`（既定 60 分）だけ一時停止してから
+  自動で再開し、後続ジョブを叩き続けません。`0` の場合は自動再開しません。
+  ログに `bot_check.detected` と `queue.paused_bot_check` /
+  `queue.resumed_bot_check` を記録し、トレイにも `[bot判定・冷却中]` と表示します。
+- CLI（単発 URL／リンクリスト）は冷却を待たず、bot 判定でエラー終了します
+  （終了コード 1）。リンクリストの場合は残りの項目を処理しません。
+
 ### トレイ入力のオプション
 
 入力形式は `<YouTube URL> [--mode audio|video|--audio|--video] [--yt-dlp options]` です。
@@ -223,6 +244,50 @@ yt-dlp へそのまま渡されます。起動時に渡した未知の long opti
 `config.toml` がない場合は、初回起動時に実行ファイルと同じディレクトリへ自動作成します。
 `config.toml` は実行ファイルと同じディレクトリに置きます。`--config` で明示指定も可能です。
 `yt-dlp` と `ffmpeg` は PATH 上、または `yt_dlp_location` / `ffmpeg_location` で指定します。
+
+### cookies 設定
+
+`config.toml` の `cookies` に Netscape形式 `cookies.txt` のパスを指定すると、yt-dlp の
+全呼び出し（メタデータ取得・ダウンロード）に `--cookies` で渡されます。相対パスは
+`config.toml` のあるディレクトリ基準で解決されます。yt-dlp の書き戻しで元ファイルが壊れないよう一時コピーが使われ、
+指定ファイルが存在しない場合は警告を出して使用しません。トレイ入力等で
+`--cookies` / `--cookies-from-browser` を明示指定した場合はそちらが優先されます。
+空文字（既定）なら無効で、匿名セッションになります。cookie の値やパスはログに出ません。
+
+
+### portable 配置（deno / bgutil PO token）
+
+deno・bgutil PO token provider・yt-dlp plugin をアプリ配下に置き、
+`%APPDATA%`・`%USERPROFILE%`・PATH に触らずに使うための設定です。
+`config.toml` の `[portable]` セクションで指定すると、yt-dlp の全呼び出し
+（probe / extract / download）に渡されます。相対パスは `config.toml` のある
+ディレクトリ基準で解決されます。セクションが無い既存 config では従来動作です。
+
+配置例（`E:\app-my\YtbDownloader\` 配下）:
+
+```text
+E:\app-my\YtbDownloader\
+  YtbDownloader.exe
+  config.toml
+  deno.exe
+  plugins\bgutil-ytdlp-pot-provider.zip
+  bgutil-ytdlp-pot-provider\server\...（provider 一式）
+```
+
+```toml
+[portable]
+deno_path = "deno.exe"
+bgutil_server_home = "bgutil-ytdlp-pot-provider/server"
+plugin_dir = "plugins"
+```
+
+渡し方: `deno_path` は `--js-runtimes deno:<path>`（yt-dlp 本体の JS
+チャレンジ解決と bgutil plugin の script-deno provider の両方が使います）、
+`plugin_dir` は `--plugin-dirs <path>`、`bgutil_server_home` は
+`--extractor-args youtubepot-bgutilscript:server_home=<path>` です。
+トレイ入力等でこれらを明示指定した場合は、その項目だけ明示指定が優先されます。
+空文字の項目は渡されません。PO token は正規クライアント証明であり、
+bot 判定の回避を保証するものではありません。
 
 ## ドキュメント
 

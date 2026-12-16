@@ -19,6 +19,8 @@ public sealed class DownloadQueue
     private Task? _worker;
     private bool _paused;
     private bool _offlinePaused;
+    private bool _botPaused;
+    private DateTime? _botResumeAtUtc;
     private DownloadRequest? _running;
     private long _nextSequence;
     private int _completed;
@@ -123,7 +125,7 @@ public sealed class DownloadQueue
     {
         lock (_lock)
         {
-            if (_paused || _offlinePaused || _queue.Count == 0) return null;
+            if (_paused || _offlinePaused || IsBotPausedLocked() || _queue.Count == 0) return null;
 
             // 単動画は常にプレイリストより先に処理する。
             // 未取得(サイズ不明)のものは単動画とプレイリストの間に入れる。
@@ -166,13 +168,118 @@ public sealed class DownloadQueue
     }
 
     public void Pause() { lock (_lock) _paused = true; EmitStatus(); }
-    public void Resume() { lock (_lock) _paused = false; _newItems.Set(); EmitStatus(); }
+
+    /// <summary>手動再開。bot 判定による冷却停止も解除する。</summary>
+    public void Resume()
+    {
+        bool botWasPaused;
+        lock (_lock)
+        {
+            _paused = false;
+            botWasPaused = _botPaused;
+            _botPaused = false;
+            _botResumeAtUtc = null;
+        }
+        if (botWasPaused)
+        {
+            AppLogger.Event(
+                "queue.resumed_bot_check",
+                "bot 判定によるキュー一時停止を手動で解除しました。",
+                level: "WARN");
+        }
+        _newItems.Set();
+        EmitStatus();
+    }
+
+    /// <summary>bot 判定の冷却停止中かどうか（呼び出し側で _lock 取得済み）。</summary>
+    private bool IsBotPausedLocked() =>
+        _botPaused
+        && (_botResumeAtUtc is null || DateTime.UtcNow < _botResumeAtUtc.Value);
+
+    private bool IsBotPaused
+    {
+        get { lock (_lock) return IsBotPausedLocked(); }
+    }
+
+    /// <summary>
+    /// bot 判定検出時にキューを冷却停止する。既に停止中の場合は
+    /// 再開時刻を後ろへ延ばさない（最初の検出を基準にする）。
+    /// bot_cooldown_minutes = 0 の場合は自動再開せず、手動再開まで止まる。
+    /// </summary>
+    private void SetBotPaused()
+    {
+        DateTime? resumeAtUtc;
+        lock (_lock)
+        {
+            if (_botPaused)
+                return;
+            _botPaused = true;
+            _botResumeAtUtc = _config.BotCooldownMinutes > 0
+                ? DateTime.UtcNow.AddMinutes(_config.BotCooldownMinutes)
+                : null;
+            resumeAtUtc = _botResumeAtUtc;
+        }
+        AppLogger.Event(
+            "queue.paused_bot_check",
+            resumeAtUtc is null
+                ? "YouTube の bot 判定のためキューを一時停止しました。自動再開は無効です。"
+                : "YouTube の bot 判定のためキューを一時停止しました。冷却後に自動で再開します。",
+            new
+            {
+                cooldown_minutes = _config.BotCooldownMinutes,
+                resume_at_utc = resumeAtUtc?.ToString("O"),
+            },
+            level: "WARN");
+        EmitStatus();
+    }
+
+    /// <summary>
+    /// bot 判定の冷却が終わるまで待つ。冷却終了時に一度だけ
+    /// queue.resumed_bot_check を記録する。停止要求で抜ける。
+    /// </summary>
+    private async Task WaitForBotCooldownAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            DateTime? resumeAtUtc;
+            lock (_lock)
+            {
+                if (!_botPaused)
+                    return;
+                resumeAtUtc = _botResumeAtUtc;
+            }
+            if (resumeAtUtc is not null && DateTime.UtcNow >= resumeAtUtc.Value)
+            {
+                lock (_lock)
+                {
+                    _botPaused = false;
+                    _botResumeAtUtc = null;
+                }
+                AppLogger.Event(
+                    "queue.resumed_bot_check",
+                    "bot 判定の冷却時間が経過しました。キューを再開します。");
+                EmitStatus();
+                return;
+            }
+            TimeSpan wait = resumeAtUtc is null
+                ? TimeSpan.FromMilliseconds(200)
+                : resumeAtUtc.Value - DateTime.UtcNow;
+            if (wait > TimeSpan.FromSeconds(1))
+                wait = TimeSpan.FromSeconds(1);
+            if (wait < TimeSpan.FromMilliseconds(50))
+                wait = TimeSpan.FromMilliseconds(50);
+            await Task.Delay(wait, ct).ConfigureAwait(false);
+        }
+        ct.ThrowIfCancellationRequested();
+    }
 
     public QueueStatus Status()
     {
         lock (_lock)
         {
-            return new QueueStatus(_running, _queue.ToArray(), _paused, _completed, _offlinePaused);
+            return new QueueStatus(
+                _running, _queue.ToArray(), _paused, _completed, _offlinePaused,
+                IsBotPausedLocked(), _botResumeAtUtc);
         }
     }
 
@@ -232,6 +339,8 @@ public sealed class DownloadQueue
         CancellationToken ct = _probeCts.Token;
         try
         {
+            // bot 判定の冷却中はタイトル取得でも YouTube を叩かない。
+            await WaitForBotCooldownAsync(ct).ConfigureAwait(false);
             await _probeSlots.WaitAsync(ct).ConfigureAwait(false);
             try
             {
@@ -264,6 +373,15 @@ public sealed class DownloadQueue
         catch (OperationCanceledException)
         {
             // 停止中のプローブは無視する。
+        }
+        catch (BotCheckException ex)
+        {
+            // タイトル取得で bot 判定が出た場合もキューを冷却停止する。
+            // プローブ自体は再試行しない（ダウンロード時に改めて取得する）。
+            AppLogger.Warn($"タイトルの取得を bot 判定のため中断します: {req.Url}: {ex.Message}");
+            SetBotPaused();
+            lock (_lock) req.TitleProbed = true;
+            EmitStatus();
         }
         catch (OfflineException ex)
         {
@@ -300,6 +418,19 @@ public sealed class DownloadQueue
     {
         while (!ct.IsCancellationRequested)
         {
+            if (IsBotPaused)
+            {
+                try
+                {
+                    await WaitForBotCooldownAsync(ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    // 停止時はそのまま抜ける。
+                }
+                continue;
+            }
+
             if (_config.OfflinePause && !_connectivity.IsOnline)
             {
                 try
@@ -352,6 +483,17 @@ public sealed class DownloadQueue
                     {
                         // 停止時はそのまま抜ける。
                     }
+                }
+                catch (BotCheckException ex)
+                {
+                    // bot 判定: ジョブは失敗として記録し（部分成功分は保存済み）、
+                    // キューを冷却停止して後続ジョブを叩き続けない。
+                    // 残り項目は archive により再投入時に取得済み分がスキップされる。
+                    item.Error = ex.Message;
+                    if (!item.HasFailures)
+                        item.AddFailure(item.Url, item.Title, ex.Message);
+                    AppLogger.Exception("bot 判定のためダウンロードを中断しました。", ex);
+                    SetBotPaused();
                 }
                 catch (OfflineException ex)
                 {

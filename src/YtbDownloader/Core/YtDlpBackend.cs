@@ -109,7 +109,10 @@ public sealed class YtDlpBackend : IDownloadBackend
             arguments.Add("--source-address");
             arguments.Add("0.0.0.0");
         }
-        arguments.AddRange(FilterInfoArgs(request.ExtraArgs));
+        IReadOnlyList<string> infoArgs = FilterInfoArgs(request.ExtraArgs);
+        AddSleepArguments(arguments, config, infoArgs, includeDownloadInterval: false);
+        AddPortableArguments(arguments, config, infoArgs);
+        arguments.AddRange(infoArgs);
         using CookieCopy cookies = AddCookies(arguments, config, request.ExtraArgs);
         arguments.Add(PreferSingleVideoUrl(request.Url, request.ExtraArgs));
 
@@ -117,8 +120,10 @@ public sealed class YtDlpBackend : IDownloadBackend
         {
             ProcessResult result = await RunProcessAsync(
                     ResolveYtDlp(config), arguments, progressCallback: null, ct: ct, dlId: request.DlId,
-                    environment: YtDlpUtf8Environment)
+                    environment: YtDlpUtf8Environment, stopOnBotCheck: true)
                 .ConfigureAwait(false);
+            if (result.BotCheckDetected)
+                throw new BotCheckException(BotCheckMessage);
             if (result.ExitCode != 0 || string.IsNullOrWhiteSpace(result.Stdout))
             {
                 if (NetworkErrorClassifier.IsNetworkError(result.Stderr))
@@ -214,7 +219,7 @@ public sealed class YtDlpBackend : IDownloadBackend
             AppLogger.Event("metadata.probe.cancelled", "メタデータ取得がキャンセルされました。", level: "WARN");
             throw;
         }
-        catch (OfflineException)
+        catch (Exception ex) when (ex is OfflineException or BotCheckException)
         {
             throw;
         }
@@ -311,6 +316,27 @@ public sealed class YtDlpBackend : IDownloadBackend
         AppLogger.Info($"モード: {request.Mode}");
         AppLogger.Info($"IPv4固定: {(config.ForceIpv4 ? "有効" : "無効")}");
         IReadOnlyList<string> extraArgs = FilterExtraArgs(request.ExtraArgs);
+        // cookie の値・パスはログに出さない。有効かどうかと出所だけ記録する。
+        AppLogger.Info(
+            "cookies: " + (HasCookieOption(extraArgs)
+                ? "有効（オプション指定）"
+                : string.IsNullOrWhiteSpace(config.Cookies) ? "無効" : "有効（config）"));
+        AppLogger.Info(
+            "sleep: " + (HasSleepPreset(extraArgs)
+                ? "オプション指定（-t sleep）"
+                : $"requests={FormatSeconds(config.SleepRequestsSeconds)}s " +
+                  $"interval={FormatSeconds(config.SleepIntervalSeconds)}-" +
+                  $"{FormatSeconds(config.MaxSleepIntervalSeconds)}s " +
+                  $"subtitles={FormatSeconds(config.SleepSubtitlesSeconds)}s"));
+        // portable パス自体はログに出さず、有効な項目だけ記録する。
+        AppLogger.Info(
+            "portable: " + string.Join(" ", new[]
+            {
+                ("deno", config.PortableDenoPath),
+                ("bgutil_server_home", config.PortableBgutilServerHome),
+                ("plugin_dir", config.PortablePluginDir),
+            }.Select(item =>
+                $"{item.Item1}={(string.IsNullOrWhiteSpace(item.Item2) ? "無効" : "有効")}")));
 
         string targetUrl = PreferSingleVideoUrl(request.Url, extraArgs);
         if (targetUrl != request.Url)
@@ -357,6 +383,12 @@ public sealed class YtDlpBackend : IDownloadBackend
                     $"取得できなかった項目: {failure.Url}: {failure.Reason}");
             }
         }
+
+        // メタデータ取得で bot 判定が出た場合は、取得できた項目があっても
+        // ダウンロードへ進まず中断する。進むと判定を重ねて叩くことになる。
+        // 取得済み項目は archive により次回実行時にスキップされる。
+        if (extraction.BotCheckDetected)
+            throw new BotCheckException(BotCheckMessage);
 
         if (extraction.IsPlaylist && extraction.Entries.Count == 0)
         {
@@ -547,12 +579,16 @@ public sealed class YtDlpBackend : IDownloadBackend
         // 一部ファイルが取得できたうえでのネットワーク中断は、取得済み
         // ファイルの後処理を終えてからオフライン中断として投げる。
         bool networkInterrupted = false;
+        // bot 判定で yt-dlp を止めた場合も、取得済みファイルの後処理を
+        // 終えてから BotCheckException を投げる（部分成功を失わない）。
+        bool botInterrupted = false;
         try
         {
             result = await RunProcessAsync(
                     ResolveYtDlp(config), arguments, progressCallback, ct, request.DlId,
-                    YtDlpUtf8Environment)
+                    YtDlpUtf8Environment, stopOnBotCheck: true)
                 .ConfigureAwait(false);
+            botInterrupted = result.BotCheckDetected;
         }
         catch (OperationCanceledException)
         {
@@ -629,6 +665,8 @@ public sealed class YtDlpBackend : IDownloadBackend
                     throw new OfflineException(
                         "ネットワークに接続できません。オフラインのためダウンロードを中断しました。");
                 }
+                if (botInterrupted)
+                    throw new BotCheckException(BotCheckMessage);
                 throw new InvalidOperationException(
                     $"yt-dlp の実行に失敗しました（終了コード {result.ExitCode}）: " +
                     Tail(result.Stderr, 2000));
@@ -694,7 +732,8 @@ public sealed class YtDlpBackend : IDownloadBackend
 
         if (result.Files.Count == 0)
         {
-            if (extraction.Entries.Any(entry => ArchiveContains(config, entry.Id)))
+            if (!botInterrupted
+                && extraction.Entries.Any(entry => ArchiveContains(config, entry.Id)))
             {
                 AppLogger.Info("すべて取得済みです。");
                 if (thumbnailWorkDir is not null)
@@ -1156,6 +1195,9 @@ public sealed class YtDlpBackend : IDownloadBackend
             }
         }
 
+        if (botInterrupted)
+            throw new BotCheckException(BotCheckMessage);
+
         if (networkInterrupted)
         {
             throw new OfflineException(
@@ -1280,6 +1322,8 @@ public sealed class YtDlpBackend : IDownloadBackend
             }
         }
 
+        AddSleepArguments(arguments, config, extraArgs, includeDownloadInterval: true);
+        AddPortableArguments(arguments, config, extraArgs);
         arguments.AddRange(extraArgs);
 
         if (playlistItem is not null)
@@ -1369,7 +1413,7 @@ public sealed class YtDlpBackend : IDownloadBackend
                     downloadUrl, playlistItem, config, extraArgs, request.DlId, ct)
                 .ConfigureAwait(false);
         }
-        catch (OfflineException)
+        catch (Exception ex) when (ex is OfflineException or BotCheckException)
         {
             throw;
         }
@@ -1449,7 +1493,10 @@ public sealed class YtDlpBackend : IDownloadBackend
             arguments.Add("0.0.0.0");
         }
 
-        arguments.AddRange(FilterInfoArgs(extraArgs));
+        IReadOnlyList<string> infoArgs = FilterInfoArgs(extraArgs);
+        AddSleepArguments(arguments, config, infoArgs, includeDownloadInterval: false);
+        AddPortableArguments(arguments, config, infoArgs);
+        arguments.AddRange(infoArgs);
         if (playlistItem is not null)
         {
             arguments.Add("--playlist-items");
@@ -1461,8 +1508,14 @@ public sealed class YtDlpBackend : IDownloadBackend
 
         ProcessResult result = await RunProcessAsync(
                 ResolveYtDlp(config), arguments, progressCallback: null, ct: ct, dlId: dlId,
-                environment: YtDlpUtf8Environment)
+                environment: YtDlpUtf8Environment, stopOnBotCheck: true)
             .ConfigureAwait(false);
+        if (result.BotCheckDetected && string.IsNullOrWhiteSpace(result.Stdout))
+        {
+            // bot 判定で止めたため JSON は得られていない。
+            // 残りの項目を叩き続けないよう、そのまま中断として投げる。
+            throw new BotCheckException(BotCheckMessage);
+        }
         if (result.ExitCode != 0)
         {
             Log403Diagnostics(result.Stderr, config);
@@ -1557,7 +1610,8 @@ public sealed class YtDlpBackend : IDownloadBackend
             id,
             entries,
             playlistCount,
-            failures);
+            failures,
+            result.BotCheckDetected || IsBotCheck(result.Stderr));
     }
 
     private static MediaEntry ToMediaEntry(
@@ -3055,7 +3109,8 @@ public sealed class YtDlpBackend : IDownloadBackend
         Action<DownloadProgress>? progressCallback,
         CancellationToken ct,
         string? dlId = null,
-        IReadOnlyDictionary<string, string>? environment = null)
+        IReadOnlyDictionary<string, string>? environment = null,
+        bool stopOnBotCheck = false)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -3079,6 +3134,7 @@ public sealed class YtDlpBackend : IDownloadBackend
         var stdout = new StringBuilder();
         var stderr = new StringBuilder();
         var files = new List<(string Id, string Path)>();
+        int botCheckDetected = 0;
 
         process.OutputDataReceived += (_, eventArgs) =>
         {
@@ -3116,6 +3172,30 @@ public sealed class YtDlpBackend : IDownloadBackend
                     eventArgs.Data.Trim(),
                     level: "WARN",
                     dlId: dlId);
+
+            // bot 判定が出た時点で yt-dlp を止める。プレイリストの残りや
+            // 後続ジョブを叩き続けると判定を悪化させるため。
+            // 完了済み項目は FILE: 行と archive に記録済みで、途中ファイルは
+            // --continue で再開できる。呼び出し側が部分成功を後処理する。
+            if (stopOnBotCheck
+                && IsBotCheck(eventArgs.Data)
+                && Interlocked.Exchange(ref botCheckDetected, 1) == 0)
+            {
+                AppLogger.Event(
+                    "bot_check.detected",
+                    "YouTube の bot 判定を検出しました。yt-dlp を停止します。",
+                    level: "WARN",
+                    dlId: dlId);
+                try
+                {
+                    if (!process.HasExited)
+                        process.Kill(entireProcessTree: true);
+                }
+                catch
+                {
+                    // Best effort: the process may already have exited.
+                }
+            }
         };
 
         try
@@ -3156,7 +3236,8 @@ public sealed class YtDlpBackend : IDownloadBackend
             process.ExitCode,
             stdout.ToString(),
             stderr.ToString(),
-            files);
+            files,
+            botCheckDetected != 0);
     }
 
     private static string GetString(JsonElement element, string property)
@@ -3311,6 +3392,93 @@ public sealed class YtDlpBackend : IDownloadBackend
         return false;
     }
 
+    private static bool HasCookieOption(IReadOnlyList<string> args)
+    {
+        foreach (string token in args)
+        {
+            string name = token.TrimStart('-');
+            int equals = name.IndexOf('=');
+            if (equals >= 0)
+                name = name[..equals];
+            if (name.Equals("cookies", StringComparison.OrdinalIgnoreCase)
+                || name.Equals("cookies-from-browser", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// config の [portable]（deno / bgutil provider / plugin の portable 配置）を
+    /// yt-dlp へ渡す。%APPDATA%・%USERPROFILE%・PATH に触らずに済ませるための指定で、
+    /// 未設定の項目は渡さない（従来動作）。
+    /// - deno: --js-runtimes deno:&lt;path&gt;（yt-dlp 本体の EJS 解決と、
+    ///   bgutil plugin の script-deno provider の両方がこのパスを使う）
+    /// - plugin: --plugin-dirs &lt;path&gt;
+    /// - bgutil: --extractor-args youtubepot-bgutilscript:server_home=&lt;path&gt;
+    ///   （bgutil plugin 2.0.2 の getpot_bgutil.py が
+    ///   ie_key='youtubepot-bgutilscript' / key='server_home' で読む）
+    /// ExtraArgs で明示指定された項目は config 側を追加しない（二重指定回避）。
+    /// パスの有無はここでは判定しない。存在しない場合の扱いは yt-dlp に委ねる。
+    /// </summary>
+    private static void AddPortableArguments(
+        List<string> arguments,
+        AppConfig config,
+        IReadOnlyList<string> filteredExtraArgs)
+    {
+        if (!string.IsNullOrWhiteSpace(config.PortableDenoPath)
+            && !HasOption(filteredExtraArgs, "js-runtimes"))
+        {
+            arguments.Add("--js-runtimes");
+            arguments.Add($"deno:{config.PortableDenoPath}");
+        }
+        if (!string.IsNullOrWhiteSpace(config.PortablePluginDir)
+            && !HasOption(filteredExtraArgs, "plugin-dirs"))
+        {
+            arguments.Add("--plugin-dirs");
+            arguments.Add(config.PortablePluginDir);
+        }
+        if (!string.IsNullOrWhiteSpace(config.PortableBgutilServerHome)
+            && !HasBgutilExtractorArg(filteredExtraArgs))
+        {
+            arguments.Add("--extractor-args");
+            arguments.Add(
+                $"youtubepot-bgutilscript:server_home={config.PortableBgutilServerHome}");
+        }
+    }
+
+    /// <summary>
+    /// ExtraArgs に bgutil script provider 向け extractor-args
+    /// （youtubepot-bgutilscript:...）の明示指定があるか。
+    /// 他の extractor 向け --extractor-args は併存できるため対象にしない。
+    /// </summary>
+    private static bool HasBgutilExtractorArg(IReadOnlyList<string> args)
+    {
+        for (int i = 0; i < args.Count; i++)
+        {
+            string token = args[i];
+            string? value = null;
+            if (token.Equals("--extractor-args", StringComparison.OrdinalIgnoreCase)
+                && i + 1 < args.Count)
+            {
+                value = args[i + 1];
+            }
+            else if (token.StartsWith(
+                         "--extractor-args=", StringComparison.OrdinalIgnoreCase))
+            {
+                value = token["--extractor-args=".Length..];
+            }
+            if (value is not null
+                && value.Contains(
+                    "youtubepot-bgutilscript", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// <summary>
     /// 1本の動画を指す URL に list が付いているだけ(index なし)の場合は、
     /// プレイリスト／ミックス全体ではなくその1本だけを対象にする。
@@ -3366,6 +3534,112 @@ public sealed class YtDlpBackend : IDownloadBackend
         }
     }
 
+    private const string BotCheckMessage =
+        "YouTube の bot 判定（Sign in to confirm you're not a bot）により中断しました。" +
+        "時間を置いてから再度実行してください。";
+
+    /// <summary>
+    /// yt-dlp の stderr が YouTube の bot 判定かどうか。
+    /// アポストロフィは ’（U+2019）と ' の両表記がありうるため正規化する。
+    /// 年齢確認（Sign in to confirm your age）は対象にしない。
+    /// </summary>
+    private static bool IsBotCheck(string text) =>
+        text.Replace('\u2019', '\'')
+            .Contains(
+                "Sign in to confirm you're not a bot",
+                StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// config の頻度制限を yt-dlp へ渡す。既定値は yt-dlp の -t sleep
+    /// プリセット（--sleep-subtitles 5 --sleep-requests 0.75
+    /// --sleep-interval 10 --max-sleep-interval 20）準拠。
+    /// --sleep-requests はデータ抽出中のリクエスト間隔、
+    /// --sleep-interval / --max-sleep-interval は各ダウンロード前の
+    /// ランダムな待機範囲、--sleep-subtitles は字幕取得前の待機。
+    /// 情報取得（probe / extract）では抽出リクエスト間隔だけを渡し、
+    /// ダウンロード本体では全て渡す。0 の項目は渡さない。
+    /// ExtraArgs で明示指定された項目（-t sleep プリセット含む）は
+    /// config 側を追加しない（二重指定回避、明示指定優先）。
+    /// </summary>
+    private static void AddSleepArguments(
+        List<string> arguments,
+        AppConfig config,
+        IReadOnlyList<string> filteredExtraArgs,
+        bool includeDownloadInterval)
+    {
+        if (HasSleepPreset(filteredExtraArgs))
+            return;
+
+        AddSleepOption(arguments, filteredExtraArgs,
+            "sleep-requests", config.SleepRequestsSeconds);
+        if (!includeDownloadInterval)
+            return;
+
+        // --sleep-interval の別名 --min-sleep-interval も明示指定として扱う。
+        if (!HasOption(filteredExtraArgs, "sleep-interval")
+            && !HasOption(filteredExtraArgs, "min-sleep-interval")
+            && config.SleepIntervalSeconds > 0)
+        {
+            arguments.Add("--sleep-interval");
+            arguments.Add(FormatSeconds(config.SleepIntervalSeconds));
+        }
+        AddSleepOption(arguments, filteredExtraArgs,
+            "max-sleep-interval", config.MaxSleepIntervalSeconds);
+        AddSleepOption(arguments, filteredExtraArgs,
+            "sleep-subtitles", config.SleepSubtitlesSeconds);
+    }
+
+    private static void AddSleepOption(
+        List<string> arguments,
+        IReadOnlyList<string> filteredExtraArgs,
+        string name,
+        double seconds)
+    {
+        if (seconds <= 0 || HasOption(filteredExtraArgs, name))
+            return;
+        arguments.Add("--" + name);
+        arguments.Add(FormatSeconds(seconds));
+    }
+
+    private static string FormatSeconds(double seconds) =>
+        seconds.ToString("0.###", CultureInfo.InvariantCulture);
+
+    private static bool HasOption(IReadOnlyList<string> args, string name)
+    {
+        foreach (string token in args)
+        {
+            string tokenName = token.TrimStart('-');
+            int equals = tokenName.IndexOf('=');
+            if (equals >= 0)
+                tokenName = tokenName[..equals];
+            if (tokenName.Equals(name, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    /// <summary>ExtraArgs に -t sleep / --preset-alias sleep があるか。</summary>
+    private static bool HasSleepPreset(IReadOnlyList<string> args)
+    {
+        for (int i = 0; i < args.Count; i++)
+        {
+            string token = args[i];
+            if (token.Equals("--preset-alias=sleep", StringComparison.OrdinalIgnoreCase)
+                || token.Equals("-tsleep", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            if ((token == "-t"
+                    || token.Equals("--preset-alias", StringComparison.OrdinalIgnoreCase))
+                && i + 1 < args.Count
+                && args[i + 1].Equals("sleep", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static void Log403Diagnostics(string stderr, AppConfig config)
     {
         if (!stderr.Contains("HTTP Error 403", StringComparison.OrdinalIgnoreCase))
@@ -3405,11 +3679,13 @@ public sealed class YtDlpBackend : IDownloadBackend
         string Id,
         List<MediaEntry> Entries,
         int? PlaylistCount,
-        List<DownloadFailure> Failures);
+        List<DownloadFailure> Failures,
+        bool BotCheckDetected = false);
 
     private sealed record ProcessResult(
         int ExitCode,
         string Stdout,
         string Stderr,
-        List<(string Id, string Path)> Files);
+        List<(string Id, string Path)> Files,
+        bool BotCheckDetected = false);
 }

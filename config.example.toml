@@ -54,7 +54,13 @@ audio_bitrate = 256
 # 音声のサンプリング周波数（Hz、未指定は元のまま）
 # audio_sample_rate = 48000
 
-# Cookieファイル(Netscape形式)のパス。年齢制限の動画などで使う。空なら使わない
+# Cookieファイルのパス（Netscape形式の cookies.txt）
+# 指定すると yt-dlp の全呼び出し（メタデータ取得・ダウンロード）に --cookies で渡される。
+# 相対パスは config.toml のあるディレクトリ基準で解決される。
+# yt-dlp の書き戻しで元ファイルが壊れないよう、一時コピーが使われる。
+# 指定ファイルが存在しない場合は警告を出して使用しない。
+# トレイ入力等で --cookies / --cookies-from-browser を明示指定した場合はそちらが優先される。
+# 空文字なら無効（匿名セッション）。
 cookies = ""
 
 # MusicBrainz でジャンルを照合する
@@ -74,3 +80,42 @@ offline_pause = true
 
 # 再接続の検知ポーリング間隔（秒）
 connectivity_check_interval_seconds = 10
+
+# yt-dlp の頻度制限（秒）。既定値は yt-dlp の -t sleep プリセット
+# （--sleep-subtitles 5 --sleep-requests 0.75 --sleep-interval 10
+#   --max-sleep-interval 20）と同じ。0 でその項目だけ無効。
+# sleep_requests: データ抽出中のリクエスト間隔（全呼び出しに適用）
+# sleep_interval / max_sleep_interval: 各ダウンロード前のランダムな待機範囲
+# sleep_subtitles: 字幕取得前の待機
+# トレイ入力等で sleep 系オプションを明示指定した場合はそちらが優先される。
+sleep_requests_seconds = 0.75
+sleep_interval_seconds = 10
+max_sleep_interval_seconds = 20
+sleep_subtitles_seconds = 5
+
+# YouTube の bot 判定（Sign in to confirm you're not a bot）を検出したとき、
+# トレイキューを一時停止して冷却する時間（分）。既定 60。
+# 検出時点で実行中の yt-dlp は停止し、取得済み分は保存される。
+# 0 の場合は自動再開しない。CLI は待機せずエラー終了する。
+bot_cooldown_minutes = 60
+
+# portable 配置（deno + bgutil PO token provider + yt-dlp plugin）。
+# 全てアプリ配下に置き、%APPDATA%・%USERPROFILE%・PATH に触らずに使うための指定。
+# 相対パスは config.toml のあるフォルダ基準で解決される。
+# セクション自体が無い場合・空文字の項目は従来動作（yt-dlp へ渡さない）。
+# トレイ入力等で --js-runtimes / --plugin-dirs /
+# --extractor-args "youtubepot-bgutilscript:..." を明示指定した場合は
+# その項目だけそちらが優先される。
+# 使う項目だけコメントを外して有効化する（存在しないパスを渡すと yt-dlp が失敗しうる）。
+# 配置例（E:\app-my\YtbDownloader\ 配下）:
+#   deno.exe
+#   plugins\bgutil-ytdlp-pot-provider.zip
+#   bgutil-ytdlp-pot-provider\server\...（provider 一式）
+[portable]
+# deno 実行ファイル（--js-runtimes deno:<path> で渡す）
+#deno_path = "deno.exe"
+# bgutil provider の server フォルダ
+# （--extractor-args youtubepot-bgutilscript:server_home=<path> で渡す）
+#bgutil_server_home = "bgutil-ytdlp-pot-provider/server"
+# yt-dlp plugin を置くフォルダ（--plugin-dirs <path> で渡す）
+#plugin_dir = "plugins"

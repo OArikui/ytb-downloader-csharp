@@ -344,7 +344,10 @@ public sealed class TrayApp : IDisposable
         if (_notifyIcon is null)
             return;
 
-        string tip = status.IsOffline
+        string tip = status.IsBotPaused
+            ? $"YTB Downloader: bot判定 [冷却中] " +
+              $"[{status.CompletedCount}完了/{status.Queued.Count}待ち]"
+            : status.IsOffline
             ? $"YTB Downloader: オフライン [一時停止中] " +
               $"[{status.CompletedCount}完了/{status.Queued.Count}待ち]"
             : status.Running is not null
