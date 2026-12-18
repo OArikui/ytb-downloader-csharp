@@ -5,6 +5,7 @@ using YtbDownloader.Cli;
 using YtbDownloader.Config;
 using YtbDownloader.Core;
 using YtbDownloader.Queue;
+using YtbDownloader.Tray;
 
 int fail = 0;
 void Check(string name, bool condition, string detail = "")
@@ -662,6 +663,68 @@ using (var succeeded = new ManualResetEventSlim())
     successQueue.Enqueue("https://youtu.be/fake12345", "video");
     Check("success event raised", succeeded.Wait(TimeSpan.FromSeconds(10)));
     successQueue.Stop();
+}
+
+// --- tray lifecycle state file (previous unclean exit detection) ---
+{
+    string stateDir = Path.Combine(
+        Path.GetTempPath(), "ytb-tray-state-test-" + Guid.NewGuid().ToString("N"));
+    var clock = new DateTimeOffset(2026, 12, 18, 9, 0, 0, TimeSpan.FromHours(9));
+    try
+    {
+        using var first = new TrayStateFile(
+            stateDir, "0123456789abcdef0123456789abcdef",
+            clock: () => clock, heartbeatInterval: TimeSpan.Zero);
+        TrayRunState? previous = first.Start("0.12.0");
+        Check("tray state: no previous on first start", previous is null);
+        Check("tray state: file name separated by config hash",
+            Path.GetFileName(first.StateFilePath) == "tray-state-0123456789abcdef.json",
+            first.StateFilePath);
+        TrayRunState? written = TrayStateFile.TryRead(first.StateFilePath);
+        Check("tray state: clean_exit=false while running",
+            written is { CleanExit: false, Version: "0.12.0" }
+            && written.StartedAt == clock && written.LastSeen == clock);
+
+        clock = clock.AddMinutes(5);
+        first.Heartbeat();
+        written = TrayStateFile.TryRead(first.StateFilePath);
+        Check("tray state: heartbeat updates last_seen only",
+            written is { CleanExit: false }
+            && written.LastSeen == clock
+            && written.StartedAt == clock.AddMinutes(-5));
+
+        // Simulate an unclean exit (task stop / power loss): a new instance
+        // must see the previous run as clean_exit=false with its last_seen.
+        clock = clock.AddHours(1);
+        using var second = new TrayStateFile(
+            stateDir, "0123456789abcdef0123456789abcdef",
+            clock: () => clock, heartbeatInterval: TimeSpan.Zero);
+        TrayRunState? seenPrevious = second.Start("0.12.0");
+        Check("tray state: previous unclean exit detected",
+            seenPrevious is { CleanExit: false }
+            && seenPrevious.LastSeen == clock.AddHours(-1));
+
+        second.MarkCleanExit(0);
+        written = TrayStateFile.TryRead(second.StateFilePath);
+        Check("tray state: clean exit recorded with code and time",
+            written is { CleanExit: true, ExitCode: 0 }
+            && written.ExitedAt == clock);
+
+        using var third = new TrayStateFile(
+            stateDir, "0123456789abcdef0123456789abcdef",
+            clock: () => clock, heartbeatInterval: TimeSpan.Zero);
+        Check("tray state: previous clean exit not flagged",
+            third.Start("0.12.0") is { CleanExit: true });
+
+        // A corrupt state file must not block startup.
+        File.WriteAllText(third.StateFilePath, "{not json");
+        Check("tray state: corrupt file reads as null",
+            TrayStateFile.TryRead(third.StateFilePath) is null);
+    }
+    finally
+    {
+        try { Directory.Delete(stateDir, recursive: true); } catch { }
+    }
 }
 
 Console.WriteLine(fail == 0 ? "ALL PASS" : $"{fail} FAILED");

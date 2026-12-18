@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Input;
+using YtbDownloader.Logging;
 using YtbDownloader.Queue;
 
 namespace YtbDownloader.Tray;
@@ -104,6 +105,22 @@ public partial class ControlWindow : Window
         {
             return;
         }
+        // 意図的な終了だったことを後から切り分けるため記録する。
+        QueueStatus quitStatus = _app.Queue.Status();
+        AppLogger.Info(
+            "Quit操作によりトレイを終了します " +
+            $"(running={quitStatus.Running is not null}, " +
+            $"queued={quitStatus.Queued.Count}, " +
+            $"completed={quitStatus.CompletedCount})。");
+        AppLogger.Event(
+            "tray.quit_requested",
+            "Quit操作によりトレイを終了します。",
+            new
+            {
+                running = quitStatus.Running is not null,
+                queued = quitStatus.Queued.Count,
+                completed = quitStatus.CompletedCount,
+            });
         _app.Dispose();
         System.Windows.Application.Current.Shutdown();
     }
