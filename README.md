@@ -40,8 +40,8 @@ publish 済み exe で `--version` / `--help` / 実ダウンロード / トレ�
 `v*` タグを push すると、GitHub Actions（`.github/workflows/release.yml`）が自動でビルドと同梱を行います。
 
 ```powershell
-git tag v0.12.0
-git push origin v0.12.0
+git tag v0.12.1
+git push origin v0.12.1
 ```
 
 CI の処理内容:
@@ -55,7 +55,7 @@ CI の処理内容:
 7. GitHub Release を作成し、zip・インストーラとチェックサムを添付（本文は自動生成。手書きノートは `docs/release-notes-vX.Y.Z.md` に置く）
 
 - 成果物: `YtbDownloader-vX.Y.Z-win-x64.zip`（ポータブル版）と `YtbDownloader-vX.Y.Z-win-x64-Setup.exe`（インストーラ版）
-- ハイフン付きタグ（例: `v0.12.0-beta.1`）は prerelease として公開
+- ハイフン付きタグ（例: `v0.12.1-beta.1`）は prerelease として公開
 - インストーラ版には deno v2.9.9 と bgutil-ytdlp-pot-provider 2.0.2（PO token 用）が同梱され、インストール先配下（`deno.exe`、`plugins\`、`bgutil-ytdlp-pot-provider\server\`）へ配置されます。zip 版は軽量版として同梱しません（deno だけで 101MB あるため）。zip 版で使う場合は `scripts/stage-portable.ps1` で取得して手で配置してください
 - `yt-dlp` / `ffmpeg` は同梱しません。PATH 上に置くか、`config.toml` の `yt_dlp_location` / `ffmpeg_location` で指定してください
 - zip 内の `start-tray.bat` は同じ階層の `YtbDownloader.exe` を起動します
@@ -72,8 +72,8 @@ CI の処理内容:
 ```powershell
 # publish 成果物を dist\stage に揃え、deno / bgutil 一式を dist\stage-portable に取得してから
 powershell -ExecutionPolicy Bypass -File .\scripts\stage-portable.ps1
-ISCC.exe /DAppVersion=0.12.0 installer\YtbDownloader.iss
-# -> dist\YtbDownloader-v0.12.0-win-x64-Setup.exe
+ISCC.exe /DAppVersion=0.12.1 installer\YtbDownloader.iss
+# -> dist\YtbDownloader-v0.12.1-win-x64-Setup.exe
 ```
 
 ## ログ
