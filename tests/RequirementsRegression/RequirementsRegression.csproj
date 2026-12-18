@@ -25,6 +25,8 @@
     <Compile Include="..\..\src\YtbDownloader\Queue\QueueStatus.cs" Link="QueueStatus.cs" />
     <Compile Include="..\..\src\YtbDownloader\Logging\AppLogger.cs" Link="AppLogger.cs" />
     <Compile Include="..\..\src\YtbDownloader\Tray\TrayIssueRecorder.cs" Link="TrayIssueRecorder.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Tray\TrayLifecycle.cs" Link="TrayLifecycle.cs" />
+    <Compile Include="..\..\src\YtbDownloader\Logging\UnhandledExceptionLogging.cs" Link="UnhandledExceptionLogging.cs" />
     <Compile Include="..\..\src\YtbDownloader\Config\AppConfig.cs" Link="AppConfig.cs" />
   </ItemGroup>
 </Project>

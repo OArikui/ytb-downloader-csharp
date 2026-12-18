@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -50,12 +51,16 @@ internal static class Program
                 && DefaultConfig.WriteIfMissing(configPath);
             AppConfig config = ConfigLoader.Load(configPath, appDir);
             LoggingSetup.Configure(config.LogDir);
+            // 未処理例外で落ちてもログに痕跡を残す (記録のみ、延命しない)。
+            UnhandledExceptionLogging.Register();
             bool isTray = string.IsNullOrWhiteSpace(options.Url)
                 && options.LinkListPath is null
                 && options.QuarantinePath is null;
+            using Process currentProcess = Process.GetCurrentProcess();
             AppLogger.Info(
                 $"YTB downloader v{VersionInfo.AppVersion} started." +
-                (isTray ? " tray" : ""));
+                (isTray ? " tray" : "") +
+                $" pid={currentProcess.Id} session={currentProcess.SessionId}");
             if (configCreated)
                 AppLogger.Info($"設定ファイルを作成しました: {configPath}");
 
@@ -74,6 +79,16 @@ internal static class Program
                     false, $"Local\\YtbDownloader.Tray.{configKey}", out bool firstInstance);
                 if (!firstInstance)
                 {
+                    // 自動起動が二重 (タスク + Runキー等) だと毎ログオンここに来る。
+                    // 本体の起動ログと区別できるよう、ダイアログの前に明示する。
+                    AppLogger.Warn(
+                        $"多重起動のため終了します (pid={Environment.ProcessId})。" +
+                        "本体はすでに起動しています。");
+                    AppLogger.Event(
+                        "tray.duplicate_instance",
+                        "多重起動のため終了します。",
+                        new { pid = Environment.ProcessId },
+                        level: "WARN");
                     ShowStartupMessage("YTB Downloader はすでに起動しています。タスクトレイを確認してください。");
                     return 0;
                 }
@@ -86,6 +101,31 @@ internal static class Program
                     Path.Combine(appDir, "tray_issues.txt"));
                 backend.IssueRecorder = issueRecorder;
                 queue.IssueRecorder = issueRecorder;
+                // 前回どう終わったかを次回起動時に追えるよう、状態ファイルを
+                // clean_exit=false で書き、正常終了時のみ true にする。
+                // タスクスケジューラ停止・電源断・クラッシュでは false のまま残る。
+                var trayState = new TrayStateFile(config.LogDir, configKey);
+                TrayRunState? previous = trayState.Start(VersionInfo.AppVersion);
+                if (previous is { CleanExit: false })
+                {
+                    AppLogger.Warn(
+                        "前回のトレイは正常終了していません " +
+                        $"(pid={previous.Pid}, started_at={previous.StartedAt:yyyy-MM-dd HH:mm:ss}, " +
+                        $"last_seen={previous.LastSeen:yyyy-MM-dd HH:mm:ss})。" +
+                        "タスクスケジューラ停止・電源断・クラッシュ等が考えられます。");
+                    AppLogger.Event(
+                        "tray.previous_unclean_exit",
+                        "前回のトレイは正常終了していません。",
+                        new
+                        {
+                            previous_pid = previous.Pid,
+                            previous_started_at = previous.StartedAt.ToString("O"),
+                            previous_last_seen = previous.LastSeen.ToString("O"),
+                            previous_version = previous.Version,
+                        },
+                        level: "WARN");
+                }
+
                 var app = new App
                 {
                     BootstrapConfig = config,
@@ -93,7 +133,31 @@ internal static class Program
                     BootstrapExtraArgs = options.ExtraArgs,
                 };
                 app.InitializeComponent();
-                int exitCode = app.Run();
+                var uptime = Stopwatch.StartNew();
+                int exitCode;
+                try
+                {
+                    exitCode = app.Run();
+                    trayState.MarkCleanExit(exitCode);
+                }
+                finally
+                {
+                    // 例外で抜けた場合は clean_exit=false のまま残す。
+                    trayState.Dispose();
+                }
+                uptime.Stop();
+                AppLogger.Info(
+                    $"トレイを終了しました (exit_code={exitCode}, " +
+                    $"uptime={uptime.Elapsed:dd\\.hh\\:mm\\:ss})。");
+                AppLogger.Event(
+                    "tray.exited",
+                    "トレイを終了しました。",
+                    new
+                    {
+                        exit_code = exitCode,
+                        uptime_seconds = (long)uptime.Elapsed.TotalSeconds,
+                        pid = Environment.ProcessId,
+                    });
                 issueRecorder.Dispose();
                 return exitCode;
             }

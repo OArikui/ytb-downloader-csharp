@@ -82,6 +82,31 @@ ISCC.exe /DAppVersion=0.12.0 installer\YtbDownloader.iss
 
 イベントはダウンロードの開始／完了／失敗、メタデータ取得、ファイル命名、ジャンル照合、変換、サムネイル、タグ付けを記録します。URL内のユーザー名・パスワード等の認証情報、Authorization／Cookie系ヘッダー、および秘密キー名に一致するクエリ値・構造化データ値を、`.log` と `.jsonl` の書き込み直前にマスキングします。YouTube動画の識別・再生位置に必要な `v` / `list` / `index` / `t` は保持し、秘密パラメータ `lsig` 等は伏せます。秘密キー名は完全一致で判定し、通常の `exit_code` / `author` / `state` 等は保持します。
 
+トレイのライフサイクルも記録します。起動行には `pid` / `session` が付き、多重起動で終了した場合はその旨を WARN で残します。Quit 操作、ログオフ／シャットダウン検知（`tray.session_ending`）、終了コードと稼働時間（`tray.exited`）、未処理例外もログに残ります。あわせて `log_dir` 配下の状態ファイル `tray-state-<configハッシュ>.json` に、起動時に `clean_exit=false`、5分ごとに `last_seen`、正常終了時に `clean_exit=true` を書きます。次回起動時に前回が `clean_exit=false` のままなら「前回のトレイは正常終了していません」と最終生存時刻付きで WARN します。
+
+### 自動起動（タスクスケジューラを使う場合）
+
+インストーラの自動起動は HKCU Run キー方式です。手動でスケジュールタスクから起動する場合は、タスク作成時の既定値のままにしないでください。既定値では、AC からバッテリーに切り替わった時点でタスクごと停止され、トレイが無言で消えます（実際に発生した事例があります）。また実行時間制限の既定値（3日）でも常駐トレイは止められます。次を必須設定としてください。
+
+- `StopIfGoingOnBatteries=false`（「コンピューターを AC 電源で使用している場合にのみタスクを開始する」の停止側を無効化）
+- `DisallowStartIfOnBatteries=false`（バッテリー駆動中でもログオン時に開始できるようにする）
+- `ExecutionTimeLimit=PT0S`（実行時間制限なし。「タスクを停止するまでの時間」を無制限にする）
+
+PowerShell では次のように設定できます。
+
+```powershell
+$task = Get-ScheduledTask -TaskName 'YtbDownloaderTray'
+$settings = $task.Settings
+$settings.StopIfGoingOnBatteries = $false
+$settings.DisallowStartIfOnBatteries = $false
+$settings.ExecutionTimeLimit = 'PT0S'
+Set-ScheduledTask -TaskName 'YtbDownloaderTray' -Settings $settings
+```
+
+自動起動は1方式に統一してください。タスクと Run キーの両方があると毎ログオン二重に起動し、片方が多重起動ダイアログで止まります。
+
+トレイが無言で消えた場合は、まずアプリログの `tray.previous_unclean_exit`（前回異常終了と最終生存時刻）と状態ファイル `tray-state-*.json` を確認してください。タスク経由の場合は、イベントビューアーの `Microsoft-Windows-TaskScheduler/Operational`（無効化されている環境では有効化が必要）の id=111（タスク終了）／ id=330（停止要求）と、タスクの `LastTaskResult` が 267014（0x41306、強制終了）になっていないかも確認先になります。
+
 ## スモークテスト
 
 publish 済みの exe を起動し、一定時間クラッシュせずに動作するか確認します。
