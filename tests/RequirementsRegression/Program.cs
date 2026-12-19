@@ -665,7 +665,7 @@ using (var succeeded = new ManualResetEventSlim())
     successQueue.Stop();
 }
 
-// --- bot 判定冷却中の強制リトライ ---
+// --- bot 判定冷却中の強制リトライ／冷却明け自動再投入 ---
 AppConfig BotConfig(double cooldownMinutes) => new()
 {
     DownloadDir = Path.Combine(Path.GetTempPath(), "ytb-bot-test-downloads"),
@@ -750,25 +750,74 @@ var botMonitor = new FakeConnectivityMonitor();
     queue.Stop();
 }
 
-// 自然冷却終了では保持ジョブを破棄し、再投入しない。
+// 自然冷却明けでは失敗ジョブを先頭に再投入し、後続より先に実行する。
 {
     var backend = new FakeBotBackend { FailDownloadTimes = 1 };
     var queue = new DownloadQueue(BotConfig(0.02), backend, botMonitor);
     queue.Start();
     DownloadRequest failed = queue.Enqueue(
-        "https://www.youtube.com/watch?v=expirebot12", "video");
+        "https://www.youtube.com/watch?v=expirebot12", "audio",
+        extraArgs: ["--proxy", "http://example.invalid:1"]);
     bool cooling = SpinWait.SpinUntil(
         () => failed.Done && queue.Status().IsBotPaused, TimeSpan.FromSeconds(10));
-    Check("force retry: short cooldown starts", cooling);
-    bool expired = SpinWait.SpinUntil(
-        () => !queue.Status().IsBotPaused, TimeSpan.FromSeconds(10));
-    Check("force retry: natural expiry discards held job",
-        expired && !queue.Status().HasBotFailedRequest
-        && !queue.Status().CanForceRetryBot);
-    Check("force retry: false after natural expiry", !queue.ForceRetryBotPaused());
-    Thread.Sleep(500);
-    Check("force retry: natural expiry does not requeue",
-        backend.DownloadCalls == 1, backend.DownloadCalls.ToString());
+    Check("cooldown expiry: short cooldown starts", cooling);
+    queue.Enqueue("https://www.youtube.com/watch?v=afterbot123", "video");
+    bool finished = SpinWait.SpinUntil(
+        () => queue.Status().CompletedCount == 3, TimeSpan.FromSeconds(15));
+    Check("cooldown expiry: retry and next job complete", finished,
+        queue.Status().CompletedCount.ToString());
+    IReadOnlyList<DownloadRequest> calls = backend.DownloadRequests;
+    Check("cooldown expiry: failed job requeued first",
+        calls.Count == 3
+        && calls[1].Url == failed.Url
+        && calls[2].Url == "https://www.youtube.com/watch?v=afterbot123",
+        string.Join(",", calls.Select(c => c.Url)));
+    Check("cooldown expiry: retry is a new request carrying metadata",
+        calls.Count == 3
+        && calls[1].DlId != failed.DlId
+        && calls[1].Mode == "audio"
+        && calls[1].Priority == 1
+        && calls[1].ExtraArgs.SequenceEqual(["--proxy", "http://example.invalid:1"])
+        && calls[1].Title == "Fake Title"
+        && calls[1].ResolvedTitle == "Fake Song"
+        && calls[1].Error is null
+        && calls[1].SavedFiles.Count == 1);
+    Check("cooldown expiry: no held job after requeue",
+        !queue.Status().IsBotPaused
+        && !queue.Status().HasBotFailedRequest
+        && !queue.Status().CanForceRetryBot
+        && !queue.ForceRetryBotPaused());
+    queue.Stop();
+}
+
+// 再投入ジョブが再度 bot 判定になったら再冷却し、明けたらまた再投入する。
+{
+    var backend = new FakeBotBackend { FailDownloadTimes = 2 };
+    var queue = new DownloadQueue(BotConfig(0.02), backend, botMonitor);
+    queue.Start();
+    DownloadRequest failed = queue.Enqueue(
+        "https://www.youtube.com/watch?v=loopbot1234", "video");
+    bool cooling = SpinWait.SpinUntil(
+        () => failed.Done && queue.Status().IsBotPaused, TimeSpan.FromSeconds(10));
+    Check("cooldown expiry: loop case first cooldown", cooling);
+    // 1回目の冷却明け再投入も bot 判定で失敗し、2回目の冷却に入る。
+    bool coolingAgain = SpinWait.SpinUntil(
+        () => backend.DownloadCalls == 2
+            && queue.Status().IsBotPaused
+            && queue.Status().HasBotFailedRequest,
+        TimeSpan.FromSeconds(15));
+    Check("cooldown expiry: retry bot failure re-cools", coolingAgain,
+        backend.DownloadCalls.ToString());
+    bool finished = SpinWait.SpinUntil(
+        () => queue.Status().CompletedCount == 3, TimeSpan.FromSeconds(15));
+    IReadOnlyList<DownloadRequest> calls = backend.DownloadRequests;
+    Check("cooldown expiry: second retry eventually succeeds",
+        finished
+        && calls.Count == 3
+        && calls.All(c => c.Url == failed.Url)
+        && calls[2].Error is null
+        && calls[2].SavedFiles.Count == 1,
+        string.Join(",", calls.Select(c => c.Url)));
     queue.Stop();
 }
 

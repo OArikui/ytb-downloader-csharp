@@ -23,10 +23,10 @@ public sealed class DownloadQueue
     private DateTime? _botResumeAtUtc;
 
     /// <summary>
-    /// ダウンロード中の bot 判定で失敗したジョブ。冷却中の強制リトライで
-    /// 再投入するために保持する。プローブ起因の冷却では保持しない
-    /// （そのジョブはキューに残っている）。自然冷却終了・手動再開・
-    /// 強制リトライのいずれでも破棄する。
+    /// ダウンロード中の bot 判定で失敗したジョブ。冷却中の強制リトライ
+    /// または自然冷却明けに再投入するために保持する。プローブ起因の
+    /// 冷却では保持しない（そのジョブはキューに残っている）。
+    /// 手動再開では破棄する。
     /// </summary>
     private DownloadRequest? _botFailedRequest;
     private DownloadRequest? _running;
@@ -180,7 +180,8 @@ public sealed class DownloadQueue
 
     /// <summary>
     /// 手動再開。bot 判定による冷却停止も解除する。保持していた
-    /// bot 判定失敗ジョブは破棄する（再投入は強制リトライだけが行う）。
+    /// bot 判定失敗ジョブは破棄する（再投入は強制リトライと
+    /// 自然冷却明けだけが行う）。
     /// </summary>
     public void Resume()
     {
@@ -230,41 +231,12 @@ public sealed class DownloadQueue
             if (failed is not null)
             {
                 previousDlId = failed.DlId;
-                retry = new DownloadRequest
-                {
-                    Url = failed.Url,
-                    Mode = failed.Mode,
-                    Description = failed.Description,
-                    Kind = failed.Kind,
-                    VideoId = failed.VideoId,
-                    Title = failed.Title,
-                    ResolvedTitle = failed.ResolvedTitle,
-                    TitleProbed = failed.TitleProbed,
-                    Priority = 1,
-                    ExtraArgs = failed.ExtraArgs,
-                    Sequence = Interlocked.Increment(ref _nextSequence),
-                };
-                _queue.Insert(0, retry);
+                retry = CreateBotRetryLocked(failed);
             }
         }
 
         if (retry is not null)
-        {
-            using (AppLogger.BeginDownload(retry.DlId))
-            {
-                AppLogger.Event(
-                    "queue.enqueued",
-                    "bot 判定で失敗したダウンロード要求を強制リトライで再投入しました。",
-                    new
-                    {
-                        mode = retry.Mode,
-                        priority = retry.Priority,
-                        url = retry.Url,
-                        video_id = retry.VideoId,
-                        previous_dl_id = previousDlId,
-                    });
-            }
-        }
+            LogBotRetryEnqueued(retry, previousDlId, "強制リトライ");
         AppLogger.Event(
             "queue.force_retry_bot_check",
             retry is not null
@@ -288,6 +260,53 @@ public sealed class DownloadQueue
         return true;
     }
 
+    /// <summary>
+    /// bot 判定で失敗したジョブの再投入リクエストを作り、キューの
+    /// 先頭へ入れる（呼び出し側で _lock 取得済み）。同一 URL/Mode/
+    /// ExtraArgs の新規リクエスト（新 DlId、Priority=1）とし、
+    /// Title/Kind/VideoId/ResolvedTitle/TitleProbed を引き継いで
+    /// タイトル再取得で余分に YouTube を叩かない。取得済み分は
+    /// archive でスキップされる。
+    /// </summary>
+    private DownloadRequest CreateBotRetryLocked(DownloadRequest failed)
+    {
+        var retry = new DownloadRequest
+        {
+            Url = failed.Url,
+            Mode = failed.Mode,
+            Description = failed.Description,
+            Kind = failed.Kind,
+            VideoId = failed.VideoId,
+            Title = failed.Title,
+            ResolvedTitle = failed.ResolvedTitle,
+            TitleProbed = failed.TitleProbed,
+            Priority = 1,
+            ExtraArgs = failed.ExtraArgs,
+            Sequence = Interlocked.Increment(ref _nextSequence),
+        };
+        _queue.Insert(0, retry);
+        return retry;
+    }
+
+    private static void LogBotRetryEnqueued(
+        DownloadRequest retry, string? previousDlId, string reason)
+    {
+        using (AppLogger.BeginDownload(retry.DlId))
+        {
+            AppLogger.Event(
+                "queue.enqueued",
+                $"bot 判定で失敗したダウンロード要求を{reason}で再投入しました。",
+                new
+                {
+                    mode = retry.Mode,
+                    priority = retry.Priority,
+                    url = retry.Url,
+                    video_id = retry.VideoId,
+                    previous_dl_id = previousDlId,
+                });
+        }
+    }
+
     /// <summary>bot 判定の冷却停止中かどうか（呼び出し側で _lock 取得済み）。</summary>
     private bool IsBotPausedLocked() =>
         _botPaused
@@ -303,7 +322,7 @@ public sealed class DownloadQueue
     /// 再開時刻を後ろへ延ばさない（最初の検出を基準にする）。
     /// bot_cooldown_minutes = 0 の場合は自動再開せず、手動再開まで止まる。
     /// ダウンロード中の失敗（<paramref name="failedRequest"/>）は
-    /// 強制リトライ用に保持する。プローブ起因では渡さない。
+    /// 再投入（強制リトライ／自然冷却明け）用に保持する。プローブ起因では渡さない。
     /// </summary>
     private void SetBotPaused(DownloadRequest? failedRequest = null)
     {
@@ -339,8 +358,11 @@ public sealed class DownloadQueue
     }
 
     /// <summary>
-    /// bot 判定の冷却が終わるまで待つ。冷却終了時に一度だけ
-    /// queue.resumed_bot_check を記録する。停止要求で抜ける。
+    /// bot 判定の冷却が終わるまで待つ。冷却終了時に、保持していた
+    /// 失敗ジョブがあれば先頭に再投入してからキューを再開し、
+    /// 一度だけ queue.resumed_bot_check を記録する。再投入ジョブが
+    /// 再度 bot 判定になれば再び冷却し、明けたらまた再投入する
+    /// （回数上限なし。冷却時間が間隔になる）。停止要求で抜ける。
     /// </summary>
     private async Task WaitForBotCooldownAsync(CancellationToken ct)
     {
@@ -355,17 +377,50 @@ public sealed class DownloadQueue
             }
             if (resumeAtUtc is not null && DateTime.UtcNow >= resumeAtUtc.Value)
             {
+                DownloadRequest? retry = null;
+                string? previousDlId = null;
                 lock (_lock)
                 {
+                    // 複数の待機者（ワーカー／プローブ）が同時に期限切れを
+                    // 見ても、解除と再投入は最初の一人だけが行う。
+                    if (!_botPaused
+                        || _botResumeAtUtc is null
+                        || DateTime.UtcNow < _botResumeAtUtc.Value)
+                    {
+                        // 他の待機者が解除済み、または新しい冷却が
+                        // 張り直されている。ループ先頭で再判定する。
+                        continue;
+                    }
+                    DownloadRequest? failed = _botFailedRequest;
+                    _botFailedRequest = null;
                     _botPaused = false;
                     _botResumeAtUtc = null;
-                    // 自然冷却終了では失敗ジョブを再投入しない。
-                    _botFailedRequest = null;
+                    if (failed is not null)
+                    {
+                        previousDlId = failed.DlId;
+                        retry = CreateBotRetryLocked(failed);
+                    }
                 }
+                if (retry is not null)
+                    LogBotRetryEnqueued(retry, previousDlId, "冷却明け");
                 AppLogger.Event(
                     "queue.resumed_bot_check",
-                    "bot 判定の冷却時間が経過しました。キューを再開します。");
+                    retry is not null
+                        ? "bot 判定の冷却時間が経過しました。失敗した項目を再投入してキューを再開します。"
+                        : "bot 判定の冷却時間が経過しました。キューを再開します。",
+                    new
+                    {
+                        requeued = retry is not null,
+                        url = retry?.Url,
+                        mode = retry?.Mode,
+                        previous_dl_id = previousDlId,
+                        dl_id = retry?.DlId,
+                    });
                 EmitStatus();
+                _newItems.Set();
+                // タイトル未取得のまま失敗していた場合だけ先行取得をやり直す。
+                if (retry is not null && !retry.TitleProbed)
+                    _ = ResolveTitleAsync(retry);
                 return;
             }
             TimeSpan wait = resumeAtUtc is null
@@ -389,7 +444,7 @@ public sealed class DownloadQueue
                 _running, _queue.ToArray(), _paused, _completed, _offlinePaused,
                 botPaused, _botResumeAtUtc,
                 CanForceRetryBot: botPaused,
-                // 期限切れ直後、解除処理が保持ジョブを破棄するまでの間も
+                // 期限切れ直後、解除処理が保持ジョブを再投入するまでの間も
                 // 「再投入可能」とは表示しない。
                 HasBotFailedRequest: botPaused && _botFailedRequest is not null);
         }
