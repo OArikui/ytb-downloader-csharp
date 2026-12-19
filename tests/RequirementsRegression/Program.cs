@@ -665,6 +665,192 @@ using (var succeeded = new ManualResetEventSlim())
     successQueue.Stop();
 }
 
+// --- bot 判定冷却中の強制リトライ／冷却明け自動再投入 ---
+AppConfig BotConfig(double cooldownMinutes) => new()
+{
+    DownloadDir = Path.Combine(Path.GetTempPath(), "ytb-bot-test-downloads"),
+    ArchiveFile = Path.Combine(Path.GetTempPath(), "ytb-bot-test-archive.txt"),
+    LogDir = Path.Combine(Path.GetTempPath(), "ytb-bot-test-logs"),
+    FfmpegLocation = "ffmpeg",
+    OfflinePause = false,
+    BotCooldownMinutes = cooldownMinutes,
+};
+var botMonitor = new FakeConnectivityMonitor();
+
+// 失敗ジョブを再投入して即実行し、後続ジョブより先に成功する。
+{
+    var backend = new FakeBotBackend { FailDownloadTimes = 1 };
+    var queue = new DownloadQueue(BotConfig(60), backend, botMonitor);
+    queue.Start();
+    Check("force retry: false when not cooling", !queue.ForceRetryBotPaused());
+    DownloadRequest failed = queue.Enqueue(
+        "https://www.youtube.com/watch?v=botfail1234", "audio",
+        extraArgs: ["--proxy", "http://example.invalid:1"]);
+    bool cooling = SpinWait.SpinUntil(
+        () => failed.Done && queue.Status().IsBotPaused, TimeSpan.FromSeconds(10));
+    Check("force retry: bot failure starts cooldown", cooling);
+    QueueStatus coolingStatus = queue.Status();
+    Check("force retry: status exposes retry availability",
+        coolingStatus.CanForceRetryBot && coolingStatus.HasBotFailedRequest);
+    queue.Enqueue("https://www.youtube.com/watch?v=nextjob1234", "video");
+    Check("force retry: accepted during cooldown", queue.ForceRetryBotPaused());
+    bool finished = SpinWait.SpinUntil(
+        () => queue.Status().CompletedCount == 3, TimeSpan.FromSeconds(10));
+    Check("force retry: retry and next job complete", finished,
+        queue.Status().CompletedCount.ToString());
+    IReadOnlyList<DownloadRequest> calls = backend.DownloadRequests;
+    Check("force retry: failed job requeued first",
+        calls.Count == 3
+        && calls[1].Url == failed.Url
+        && calls[2].Url == "https://www.youtube.com/watch?v=nextjob1234",
+        string.Join(",", calls.Select(c => c.Url)));
+    Check("force retry: retry is a new request carrying metadata",
+        calls.Count == 3
+        && calls[1].DlId != failed.DlId
+        && calls[1].Mode == "audio"
+        && calls[1].Priority == 1
+        && calls[1].ExtraArgs.SequenceEqual(["--proxy", "http://example.invalid:1"])
+        && calls[1].Title == "Fake Title"
+        && calls[1].ResolvedTitle == "Fake Song"
+        && calls[1].Error is null
+        && calls[1].SavedFiles.Count == 1);
+    Check("force retry: false after cooldown cleared", !queue.ForceRetryBotPaused());
+    queue.Stop();
+}
+
+// 手動 Resume では保持ジョブを破棄し、後日の冷却で古い失敗を再投入しない。
+{
+    var backend = new FakeBotBackend { FailDownloadTimes = 2 };
+    var queue = new DownloadQueue(BotConfig(60), backend, botMonitor);
+    queue.Start();
+    DownloadRequest first = queue.Enqueue(
+        "https://www.youtube.com/watch?v=firstbot123", "video");
+    bool cooling = SpinWait.SpinUntil(
+        () => first.Done && queue.Status().IsBotPaused, TimeSpan.FromSeconds(10));
+    Check("force retry: resume case cools down", cooling);
+    queue.Resume();
+    Check("force retry: resume discards held job",
+        !queue.Status().HasBotFailedRequest && !queue.ForceRetryBotPaused());
+    Thread.Sleep(500);
+    Check("force retry: resume does not requeue", backend.DownloadCalls == 1,
+        backend.DownloadCalls.ToString());
+    DownloadRequest second = queue.Enqueue(
+        "https://www.youtube.com/watch?v=secondbot12", "video");
+    bool coolingAgain = SpinWait.SpinUntil(
+        () => second.Done && queue.Status().IsBotPaused, TimeSpan.FromSeconds(10));
+    Check("force retry: second bot failure cools down", coolingAgain);
+    Check("force retry: accepted for second failure", queue.ForceRetryBotPaused());
+    bool finished = SpinWait.SpinUntil(
+        () => backend.DownloadCalls == 3 && queue.Status().CompletedCount == 3,
+        TimeSpan.FromSeconds(10));
+    IReadOnlyList<DownloadRequest> calls = backend.DownloadRequests;
+    Check("force retry: only the latest failure is retried",
+        finished && calls.Count == 3 && calls[2].Url == second.Url,
+        string.Join(",", calls.Select(c => c.Url)));
+    queue.Stop();
+}
+
+// 自然冷却明けでは失敗ジョブを先頭に再投入し、後続より先に実行する。
+{
+    var backend = new FakeBotBackend { FailDownloadTimes = 1 };
+    var queue = new DownloadQueue(BotConfig(0.02), backend, botMonitor);
+    queue.Start();
+    DownloadRequest failed = queue.Enqueue(
+        "https://www.youtube.com/watch?v=expirebot12", "audio",
+        extraArgs: ["--proxy", "http://example.invalid:1"]);
+    bool cooling = SpinWait.SpinUntil(
+        () => failed.Done && queue.Status().IsBotPaused, TimeSpan.FromSeconds(10));
+    Check("cooldown expiry: short cooldown starts", cooling);
+    queue.Enqueue("https://www.youtube.com/watch?v=afterbot123", "video");
+    bool finished = SpinWait.SpinUntil(
+        () => queue.Status().CompletedCount == 3, TimeSpan.FromSeconds(15));
+    Check("cooldown expiry: retry and next job complete", finished,
+        queue.Status().CompletedCount.ToString());
+    IReadOnlyList<DownloadRequest> calls = backend.DownloadRequests;
+    Check("cooldown expiry: failed job requeued first",
+        calls.Count == 3
+        && calls[1].Url == failed.Url
+        && calls[2].Url == "https://www.youtube.com/watch?v=afterbot123",
+        string.Join(",", calls.Select(c => c.Url)));
+    Check("cooldown expiry: retry is a new request carrying metadata",
+        calls.Count == 3
+        && calls[1].DlId != failed.DlId
+        && calls[1].Mode == "audio"
+        && calls[1].Priority == 1
+        && calls[1].ExtraArgs.SequenceEqual(["--proxy", "http://example.invalid:1"])
+        && calls[1].Title == "Fake Title"
+        && calls[1].ResolvedTitle == "Fake Song"
+        && calls[1].Error is null
+        && calls[1].SavedFiles.Count == 1);
+    Check("cooldown expiry: no held job after requeue",
+        !queue.Status().IsBotPaused
+        && !queue.Status().HasBotFailedRequest
+        && !queue.Status().CanForceRetryBot
+        && !queue.ForceRetryBotPaused());
+    queue.Stop();
+}
+
+// 再投入ジョブが再度 bot 判定になったら再冷却し、明けたらまた再投入する。
+{
+    var backend = new FakeBotBackend { FailDownloadTimes = 2 };
+    var queue = new DownloadQueue(BotConfig(0.02), backend, botMonitor);
+    queue.Start();
+    DownloadRequest failed = queue.Enqueue(
+        "https://www.youtube.com/watch?v=loopbot1234", "video");
+    bool cooling = SpinWait.SpinUntil(
+        () => failed.Done && queue.Status().IsBotPaused, TimeSpan.FromSeconds(10));
+    Check("cooldown expiry: loop case first cooldown", cooling);
+    // 1回目の冷却明け再投入も bot 判定で失敗し、2回目の冷却に入る。
+    bool coolingAgain = SpinWait.SpinUntil(
+        () => backend.DownloadCalls == 2
+            && queue.Status().IsBotPaused
+            && queue.Status().HasBotFailedRequest,
+        TimeSpan.FromSeconds(15));
+    Check("cooldown expiry: retry bot failure re-cools", coolingAgain,
+        backend.DownloadCalls.ToString());
+    bool finished = SpinWait.SpinUntil(
+        () => queue.Status().CompletedCount == 3, TimeSpan.FromSeconds(15));
+    IReadOnlyList<DownloadRequest> calls = backend.DownloadRequests;
+    Check("cooldown expiry: second retry eventually succeeds",
+        finished
+        && calls.Count == 3
+        && calls.All(c => c.Url == failed.Url)
+        && calls[2].Error is null
+        && calls[2].SavedFiles.Count == 1,
+        string.Join(",", calls.Select(c => c.Url)));
+    queue.Stop();
+}
+
+// プローブ起因の冷却では保持ジョブが無く、強制リトライは冷却解除のみ。
+{
+    var backend = new FakeBotBackend
+    {
+        FailDownloadTimes = 0,
+        ProbeBotTimes = 1,
+        DownloadGate = new ManualResetEventSlim(false),
+    };
+    var queue = new DownloadQueue(BotConfig(60), backend, botMonitor);
+    queue.Start();
+    DownloadRequest queued = queue.Enqueue(
+        "https://www.youtube.com/watch?v=probebot123", "video");
+    bool cooling = SpinWait.SpinUntil(
+        () => queue.Status().IsBotPaused, TimeSpan.FromSeconds(10));
+    Check("force retry: probe bot check starts cooldown", cooling);
+    QueueStatus status = queue.Status();
+    Check("force retry: probe cooldown holds no failed job",
+        status.CanForceRetryBot && !status.HasBotFailedRequest);
+    Check("force retry: probe cooldown can be force-cleared",
+        queue.ForceRetryBotPaused());
+    backend.DownloadGate.Set();
+    bool done = SpinWait.SpinUntil(() => queued.Done, TimeSpan.FromSeconds(10));
+    IReadOnlyList<DownloadRequest> calls = backend.DownloadRequests;
+    Check("force retry: original job runs after probe cooldown cleared",
+        done && calls.Count == 1 && calls[0].DlId == queued.DlId
+        && queued.Error is null,
+        calls.Count.ToString());
+    queue.Stop();
+}
+
 // --- tray lifecycle state file (previous unclean exit detection) ---
 {
     string stateDir = Path.Combine(
@@ -759,6 +945,59 @@ sealed class FakeOfflineBackend : IDownloadBackend
         DownloadCalls++;
         if (DownloadCalls <= FailDownloadTimes)
             throw new OfflineException("fake offline download");
+        request.SavedFiles.Add(Path.Combine(config.DownloadDir, "Fake Title [fake12345].mp4"));
+        return Task.CompletedTask;
+    }
+}
+
+/// <summary>
+/// bot 判定の冷却・強制リトライ確認用。指定回数だけダウンロード／
+/// プローブで BotCheckException を投げ、以降は成功する。
+/// </summary>
+sealed class FakeBotBackend : IDownloadBackend
+{
+    private readonly object _lock = new();
+    private readonly List<DownloadRequest> _downloadRequests = [];
+    private int _downloadCalls;
+    private int _probeCalls;
+
+    public int FailDownloadTimes { get; init; }
+    public int ProbeBotTimes { get; init; }
+
+    /// <summary>ダウンロード開始を止めるゲート（プローブ起因ケースの競合回避用）。</summary>
+    public ManualResetEventSlim? DownloadGate { get; init; }
+
+    public int DownloadCalls => Volatile.Read(ref _downloadCalls);
+
+    public IReadOnlyList<DownloadRequest> DownloadRequests
+    {
+        get { lock (_lock) return _downloadRequests.ToArray(); }
+    }
+
+    public Task<DownloadInfo> ProbeAsync(
+        DownloadRequest request, AppConfig config, CancellationToken ct = default)
+    {
+        if (Interlocked.Increment(ref _probeCalls) <= ProbeBotTimes)
+            throw new BotCheckException("fake bot check probe");
+        return Task.FromResult(new DownloadInfo(
+            "single", "Fake Title", "fake12345", ResolvedTitle: "Fake Song"));
+    }
+
+    public Task DownloadAsync(
+        DownloadRequest request,
+        AppConfig config,
+        Action<DownloadInfo>? infoCallback,
+        Action<DownloadProgress>? progressCallback = null,
+        CancellationToken ct = default)
+    {
+        int call = Interlocked.Increment(ref _downloadCalls);
+        lock (_lock) _downloadRequests.Add(request);
+        DownloadGate?.Wait(TimeSpan.FromSeconds(15));
+        // 失敗時もメタデータは確定している前提で、保持ジョブへ引き継がせる。
+        infoCallback?.Invoke(new DownloadInfo(
+            "single", "Fake Title", "fake12345", ResolvedTitle: "Fake Song"));
+        if (call <= FailDownloadTimes)
+            throw new BotCheckException("fake bot check download");
         request.SavedFiles.Add(Path.Combine(config.DownloadDir, "Fake Title [fake12345].mp4"));
         return Task.CompletedTask;
     }

@@ -60,6 +60,15 @@ public partial class ControlWindow : Window
         }
 
         PauseButton.Content = status.Paused ? "Resume/再開" : "Pause/一時停止";
+
+        // 強制リトライは bot 判定の冷却中だけ出す。再投入する失敗項目が
+        // 無い冷却（プローブ起因）では冷却解除のみであることを示す。
+        RetryButton.Visibility = status.CanForceRetryBot
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+        RetryButton.ToolTip = status.HasBotFailedRequest
+            ? "bot判定の冷却を解除し、失敗した項目を再投入して即実行します"
+            : "bot判定の冷却を解除して即実行します（再投入する失敗項目はありません）";
     }
 
     private void PositionNearBottomRight()
@@ -85,6 +94,9 @@ public partial class ControlWindow : Window
         if (_app.Queue.Status().Paused) _app.Queue.Resume();
         else _app.Queue.Pause();
     }
+
+    private void RetryButton_Click(object sender, RoutedEventArgs e) =>
+        _app.Queue.ForceRetryBotPaused();
 
     private void Submit(int priority)
     {

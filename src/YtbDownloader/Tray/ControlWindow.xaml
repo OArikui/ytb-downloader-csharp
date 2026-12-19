@@ -41,6 +41,7 @@
             <Button x:Name="StackButton" Content="Stack/追加" Margin="0,0,4,0" Padding="10,4" Width="Auto" Click="StackButton_Click" />
             <Button x:Name="RunNowButton" Content="Run now/即実行" Margin="0,0,4,0" Padding="10,4" Width="Auto" Click="RunNowButton_Click" />
             <Button x:Name="PauseButton" Content="Pause/一時停止" Margin="0,0,4,0" Padding="10,4" Width="Auto" ToolTip="実行中の項目が終わった後、次の開始を止めます" Click="PauseButton_Click" />
+            <Button x:Name="RetryButton" Content="Retry/強制リトライ" Margin="0,0,4,0" Padding="10,4" Width="Auto" Visibility="Collapsed" ToolTip="bot判定の冷却を解除し、失敗した項目を再投入して即実行します" Click="RetryButton_Click" />
             <Button x:Name="FolderButton" Content="Folder/保存先" Margin="0,0,4,0" Padding="10,4" Width="Auto" Click="FolderButton_Click" />
             <Button x:Name="ClearButton" Content="Clear/消去" Margin="0,0,4,0" Padding="10,4" Width="Auto" Click="ClearButton_Click" />
             <Button x:Name="QuitButton" Content="Quit/終了" Margin="0,0,0,0" Padding="10,4" Width="Auto" Click="QuitButton_Click" />
