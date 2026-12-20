@@ -44,6 +44,11 @@ public sealed record AppConfig
     public string? PortableBgutilServerHome { get; init; }
     public string? PortablePluginDir { get; init; }
 
+    // yt-dlp の --remote-components（JS チャレンジソルバー等の取得元）。
+    // null（未設定）かつ deno_path 設定ありの場合は "ejs:github" が既定で
+    // 渡される。空文字は無効化、値指定はその値を渡す。
+    public string? PortableRemoteComponents { get; init; }
+
     public static AppConfig CreateDefault(string appDir) => new()
     {
         DownloadDir = Path.GetFullPath(Path.Combine(appDir, "downloads")),

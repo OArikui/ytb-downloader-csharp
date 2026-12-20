@@ -103,7 +103,7 @@ bot_cooldown_minutes = 60
 # 全てアプリ配下に置き、%APPDATA%・%USERPROFILE%・PATH に触らずに使うための指定。
 # 相対パスは config.toml のあるフォルダ基準で解決される。
 # セクション自体が無い場合・空文字の項目は従来動作（yt-dlp へ渡さない）。
-# トレイ入力等で --js-runtimes / --plugin-dirs /
+# トレイ入力等で --js-runtimes / --plugin-dirs / --remote-components /
 # --extractor-args "youtubepot-bgutilscript:..." を明示指定した場合は
 # その項目だけそちらが優先される。
 # 使う項目だけコメントを外して有効化する（存在しないパスを渡すと yt-dlp が失敗しうる）。
@@ -119,3 +119,8 @@ bot_cooldown_minutes = 60
 #bgutil_server_home = "bgutil-ytdlp-pot-provider/server"
 # yt-dlp plugin を置くフォルダ（--plugin-dirs <path> で渡す）
 #plugin_dir = "plugins"
+# JS チャレンジソルバー等の取得元（--remote-components <value> で渡す）。
+# 未設定かつ deno_path 設定ありの場合は "ejs:github" が既定で渡される
+# （コンポーネントは GitHub から取得され yt-dlp のキャッシュに保存される）。
+# 空文字で無効化、値を指定すればその値が渡される。
+#remote_components = "ejs:github"

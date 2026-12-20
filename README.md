@@ -325,6 +325,13 @@ plugin_dir = "plugins"
 空文字の項目は渡されません。PO token は正規クライアント証明であり、
 bot 判定の回避を保証するものではありません。
 
+`remote_components` は `--remote-components <value>` として渡されます。
+未設定かつ `deno_path` 設定ありの場合は、JS チャレンジソルバー
+`ejs:github` が既定で渡されます（コンポーネントは GitHub から取得され、
+yt-dlp のキャッシュに保存されます）。`remote_components = ""` で無効化でき、
+値を指定すればその値が渡されます。`deno_path` 未設定時は既定では渡されません
+（明示指定した場合はそのまま渡されます）。
+
 ## ドキュメント
 
 - [MIGRATION_PLAN.md](./MIGRATION_PLAN.md)

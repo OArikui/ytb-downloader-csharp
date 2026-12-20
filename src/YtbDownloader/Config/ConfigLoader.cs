@@ -112,6 +112,7 @@ public static class ConfigLoader
         string? portableDenoPath = null;
         string? portableBgutilServerHome = null;
         string? portablePluginDir = null;
+        string? portableRemoteComponents = null;
         if (GetValue(table, "portable") is { } portableValue)
         {
             if (portableValue is not TomlTable portable)
@@ -121,6 +122,9 @@ public static class ConfigLoader
             portableBgutilServerHome =
                 GetOptionalPath(portable, "bgutil_server_home", baseDir);
             portablePluginDir = GetOptionalPath(portable, "plugin_dir", baseDir);
+            // remote_components はパスではなく値そのもの。未設定（null）と
+            // 空文字（無効化）を区別するため GetOptionalPath は使わない。
+            portableRemoteComponents = GetOptionalString(portable, "remote_components");
         }
 
         string ytDlpLocation = GetString(table, "yt_dlp_location", "yt-dlp");
@@ -158,6 +162,7 @@ public static class ConfigLoader
             PortableDenoPath = portableDenoPath,
             PortableBgutilServerHome = portableBgutilServerHome,
             PortablePluginDir = portablePluginDir,
+            PortableRemoteComponents = portableRemoteComponents,
         };
     }
 
@@ -200,6 +205,10 @@ public static class ConfigLoader
         string value = GetString(table, key, "");
         return string.IsNullOrWhiteSpace(value) ? null : ResolvePath(value, baseDir);
     }
+
+    /// <summary>キーが無ければ null、あれば文字列そのもの（空文字も保持）。</summary>
+    private static string? GetOptionalString(TomlTable table, string key) =>
+        GetValue(table, key) is null ? null : GetString(table, key, "");
 
     private static object? GetValue(TomlTable table, string key) =>
         table.TryGetValue(key, out object? value) ? value : null;

@@ -335,6 +335,7 @@ public sealed class YtDlpBackend : IDownloadBackend
                 ("deno", config.PortableDenoPath),
                 ("bgutil_server_home", config.PortableBgutilServerHome),
                 ("plugin_dir", config.PortablePluginDir),
+                ("remote_components", ResolveRemoteComponents(config)),
             }.Select(item =>
                 $"{item.Item1}={(string.IsNullOrWhiteSpace(item.Item2) ? "無効" : "有効")}")));
 
@@ -3419,6 +3420,9 @@ public sealed class YtDlpBackend : IDownloadBackend
     /// - bgutil: --extractor-args youtubepot-bgutilscript:server_home=&lt;path&gt;
     ///   （bgutil plugin 2.0.2 の getpot_bgutil.py が
     ///   ie_key='youtubepot-bgutilscript' / key='server_home' で読む）
+    /// - remote_components: --remote-components &lt;value&gt;（JS チャレンジ
+    ///   ソルバー等。未設定かつ deno 設定ありなら "ejs:github" が既定。
+    ///   空文字で無効化、値指定はその値。deno 未設定時は既定では渡さない）
     /// ExtraArgs で明示指定された項目は config 側を追加しない（二重指定回避）。
     /// パスの有無はここでは判定しない。存在しない場合の扱いは yt-dlp に委ねる。
     /// </summary>
@@ -3446,6 +3450,28 @@ public sealed class YtDlpBackend : IDownloadBackend
             arguments.Add(
                 $"youtubepot-bgutilscript:server_home={config.PortableBgutilServerHome}");
         }
+        string? remoteComponents = ResolveRemoteComponents(config);
+        if (remoteComponents is not null
+            && !HasOption(filteredExtraArgs, "remote-components"))
+        {
+            arguments.Add("--remote-components");
+            arguments.Add(remoteComponents);
+        }
+    }
+
+    /// <summary>
+    /// --remote-components に渡す値を決める。明示指定（空文字含む）が
+    /// あればそれに従い、未設定の場合は deno 設定ありのときだけ
+    /// JS チャレンジソルバー "ejs:github" を既定とする
+    /// （JS ランタイムなしでは ejs が動かないため）。
+    /// </summary>
+    private static string? ResolveRemoteComponents(AppConfig config)
+    {
+        if (config.PortableRemoteComponents is { } specified)
+            return string.IsNullOrWhiteSpace(specified) ? null : specified.Trim();
+        return string.IsNullOrWhiteSpace(config.PortableDenoPath)
+            ? null
+            : "ejs:github";
     }
 
     /// <summary>
