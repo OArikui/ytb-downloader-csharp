@@ -913,6 +913,48 @@ var botMonitor = new FakeConnectivityMonitor();
     }
 }
 
+// --- portable remote_components (ejs JS challenge solver) ---
+{
+    var addPortable = typeof(YtDlpBackend).GetMethod(
+        "AddPortableArguments",
+        System.Reflection.BindingFlags.NonPublic
+            | System.Reflection.BindingFlags.Static)!;
+    string PortableArgs(AppConfig cfg, params string[] extra)
+    {
+        var args = new List<string>();
+        addPortable.Invoke(null, [args, cfg, (IReadOnlyList<string>)extra]);
+        return string.Join(" ", args);
+    }
+    AppConfig Base() => AppConfig.CreateDefault(Path.GetTempPath());
+
+    Check("remote_components: default ejs:github when deno set",
+        PortableArgs(Base() with { PortableDenoPath = "deno.exe" })
+            .Contains("--remote-components ejs:github"));
+    Check("remote_components: empty string disables",
+        !PortableArgs(Base() with
+        {
+            PortableDenoPath = "deno.exe",
+            PortableRemoteComponents = "",
+        }).Contains("--remote-components"));
+    Check("remote_components: explicit value passed",
+        PortableArgs(Base() with
+        {
+            PortableDenoPath = "deno.exe",
+            PortableRemoteComponents = "ejs:npm",
+        }).Contains("--remote-components ejs:npm"));
+    Check("remote_components: ExtraArgs takes precedence",
+        !PortableArgs(
+            Base() with { PortableDenoPath = "deno.exe" },
+            "--remote-components", "ejs:npm")
+            .Contains("ejs:github"));
+    Check("remote_components: no default without deno",
+        !PortableArgs(Base()).Contains("--remote-components"));
+    Check("remote_components: explicit value without deno still passed",
+        PortableArgs(Base() with { PortableRemoteComponents = "ejs:github" })
+            .Contains("--remote-components ejs:github"));
+
+}
+
 Console.WriteLine(fail == 0 ? "ALL PASS" : $"{fail} FAILED");
 return fail == 0 ? 0 : 1;
 
